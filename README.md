@@ -14,9 +14,7 @@ Standalone Windows x64 trainer for **Garfield Kart: Furious Racing**.
 
 ## Build and download
 
-Every push to `main` runs the Windows x64 build workflow. Open the repository's **Actions** tab, select the latest successful **Build Windows trainer** run, and download the `GarfieldKartTrainer-Windows-x64` artifact.
-
-The ZIP contains `GarfieldKartTrainer.exe`, `GarfieldKartBootstrap.dll`, and this README.
+Every push to `main` runs the Windows x64 build workflow. Open the repository's **Actions** tab, select the latest successful **Build Windows trainer** run, and download the `GarfieldKartTrainer-Windows-x64` artifact. The artifact itself is the ZIP; it contains the EXE, DLL, and README directly (no ZIP-inside-a-ZIP).
 
 ## Run
 
@@ -36,7 +34,7 @@ The window shows the Mono startup stage and live Player, AI, Gearbox, Kart, and 
 
 The log records launch, bootstrap, profiler, and hotkey status. If Mono initialization stalls, the window reports the stage number (0–8). If a modifier does not activate, check whether the corresponding callback counter increases during an offline race.
 
-The launcher starts the game and loads the profiler bootstrap into its process. The game stays open while Unity initializes Mono; the trainer reports the current initialization stage and enables the controls after the profiler is ready. It does not replace the game executable or managed assemblies.
+The launcher creates the game with its primary thread suspended, loads the bootstrap through the native Windows loader, preloads the game's own Mono DLL, and registers the profiler before resuming Unity's main thread. If initialization fails, the launcher still resumes the game and reports the exact failure stage. It does not replace the game executable or managed assemblies.
 
 ## Status
 
