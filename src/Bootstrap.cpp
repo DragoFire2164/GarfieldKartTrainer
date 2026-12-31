@@ -349,11 +349,21 @@ static DWORD WINAPI InitWorker(void*) {
     }
 
     if (g_shared) InterlockedExchange(&g_shared->initStage, 3);
-    HMODULE mono = GetModuleHandleW(L"mono-2.0-bdwgc.dll");
-    if (!mono) mono = LoadLibraryW(monoPath);
+    // Do not LoadLibrary the embedded Mono runtime ourselves. Unity must load
+    // and initialize its own Mono instance; preloading the DLL here can create
+    // a second, uninitialized runtime and makes mono_profiler_create fail.
+    // Wait for Unity's module to appear, then attach to that existing instance.
+    if (g_shared) InterlockedExchange(&g_shared->initStage, 3);
+    HMODULE mono = nullptr;
+    for (DWORD elapsed = 0; elapsed < 120000; elapsed += 50) {
+        mono = GetModuleHandleW(L"mono-2.0-bdwgc.dll");
+        if (mono) break;
+        Sleep(50);
+    }
     if (!mono) {
         if (g_shared) {
-            InterlockedExchange(&g_shared->lastError, (LONG)GetLastError());
+            InterlockedExchange(&g_shared->lastError, ERROR_TIMEOUT);
+            InterlockedExchange(&g_shared->initStage, 9);
             InterlockedExchange(&g_shared->status, -1);
         }
         SignalArmedEvent();
