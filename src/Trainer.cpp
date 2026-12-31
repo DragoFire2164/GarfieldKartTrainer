@@ -151,9 +151,14 @@ static bool InjectBootstrap(HANDLE process, const std::wstring& dllPath) {
         g_injectFailureStep = 1; g_injectWinError = ERROR_INVALID_PARAMETER; return false;
     }
 
-    const uintptr_t remoteLdrLoadDll = RemoteLdrLoadDllAddress(process);
+    uintptr_t remoteLdrLoadDll = 0;
+    for (int attempt = 0; attempt < 100 && !remoteLdrLoadDll; ++attempt) {
+        remoteLdrLoadDll = RemoteLdrLoadDllAddress(process);
+        if (!remoteLdrLoadDll) Sleep(20);
+    }
     if (!remoteLdrLoadDll) {
-        g_injectFailureStep = 2; g_injectWinError = GetLastError();
+        g_injectFailureStep = 2;
+        g_injectWinError = GetLastError() ? GetLastError() : ERROR_MOD_NOT_FOUND;
         return false;
     }
 
@@ -195,9 +200,9 @@ static bool InjectBootstrap(HANDLE process, const std::wstring& dllPath) {
     auto write64 = [&code](SIZE_T offset, ULONGLONG value) {
         std::memcpy(code.data() + offset, &value, sizeof(value));
     };
-    write64(13, remoteUnicode);
-    write64(23, remoteModuleOut);
-    write64(33, remoteLdrLoadDll);
+    write64(12, remoteUnicode);
+    write64(22, remoteModuleOut);
+    write64(32, remoteLdrLoadDll);
 
     RemoteUnicodeString64 unicode{};
     unicode.length = static_cast<USHORT>(dllPath.size() * sizeof(wchar_t));
