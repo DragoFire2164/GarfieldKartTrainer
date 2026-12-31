@@ -177,11 +177,14 @@ static int __cdecl CallFilter(void*, MonoMethod* method) {
 
     const bool isUpdate = std::strcmp(methodName, "Update") == 0;
     const bool isFixedUpdate = std::strcmp(methodName, "FixedUpdate") == 0;
+    const bool isFrameMethod = isUpdate || isFixedUpdate;
+    const bool isAiClass = std::strcmp(className, "GkRacingAI") == 0 ||
+                           std::strcmp(className, "RacingAI") == 0;
     const bool shouldInstrument =
-        (std::strcmp(className, "KartHumanController") == 0 && isUpdate) ||
-        (std::strcmp(className, "GkRacingAI") == 0 && isUpdate) ||
+        (std::strcmp(className, "KartHumanController") == 0 && isFrameMethod) ||
+        (isAiClass && isFrameMethod) ||
         (std::strcmp(className, "KartArcadeGearBox") == 0 && isUpdate) ||
-        (std::strcmp(className, "Kart") == 0 && (isUpdate || isFixedUpdate));
+        (std::strcmp(className, "Kart") == 0 && isFrameMethod));
     return shouldInstrument ? ((1 << 3) | (1 << 4)) : 0; // LEAVE | LEAVE_CONTEXT
 }
 
@@ -265,7 +268,8 @@ static void __cdecl MethodLeave(void*, MonoMethod* method, MonoProfilerCallConte
         const char* className = klass ? g_mono.classGetName(klass) : nullptr;
         if (className && std::strcmp(className, "KartHumanController") == 0) {
             HandlePlayerUpdate(instance);
-        } else if (className && std::strcmp(className, "GkRacingAI") == 0) {
+        } else if (className && (std::strcmp(className, "GkRacingAI") == 0 ||
+                                std::strcmp(className, "RacingAI") == 0)) {
             HandleAIUpdate(instance);
         } else if (className && std::strcmp(className, "KartArcadeGearBox") == 0) {
             HandleGearboxUpdate(instance);
