@@ -5,6 +5,7 @@
 #include <ShlObj.h>
 #include <Psapi.h>
 #include <filesystem>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -164,9 +165,9 @@ static std::vector<wchar_t> BuildGameEnvironment() {
     std::vector<wchar_t> block;
     for (const auto& entry : entries) {
         block.insert(block.end(), entry.begin(), entry.end());
-        block.push_back(L'\\0');
+        block.push_back(L'\0');
     }
-    block.push_back(L'\\0');
+    block.push_back(L'\0');
     return block;
 }
 
@@ -279,11 +280,15 @@ static void UpdateUi() {
     } else if (state == 2) {
         LONG player = InterlockedCompareExchange(&g_shared->playerTicks, 0, 0);
         LONG ai = InterlockedCompareExchange(&g_shared->aiTicks, 0, 0);
+        LONG gearbox = InterlockedCompareExchange(&g_shared->gearboxTicks, 0, 0);
+        LONG kart = InterlockedCompareExchange(&g_shared->kartTicks, 0, 0);
         if (player > 0) {
-            std::wstringstream ss; ss << L"Profiler active. Player hook: OK | AI hook calls: " << ai;
+            std::wstringstream ss;
+            ss << L"Hooks active | P:" << player << L" AI:" << ai
+               << L" Gear:" << gearbox << L" Kart:" << kart;
             SetStatus(ss.str());
         } else {
-            SetStatus(L"Profiler active. Start a race to activate player and AI hooks.");
+            SetStatus(L"Profiler active. Start an offline race to activate hooks.");
         }
     }
 }
