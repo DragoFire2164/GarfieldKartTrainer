@@ -229,7 +229,8 @@ static void HandleAIUpdate(MonoObject* ai) {
 static void __cdecl MethodLeave(void*, MonoMethod* method, MonoProfilerCallContext* context) {
     if (!method || !context) return;
     void* thisBuffer = g_mono.getThis(context);
-    MonoObject* instance = reinterpret_cast<MonoObject*>(thisBuffer);
+    // Call-context introspection returns an allocated buffer containing the object reference.
+    MonoObject* instance = thisBuffer ? *reinterpret_cast<MonoObject**>(thisBuffer) : nullptr;
     if (instance) {
         MonoClass* klass = g_mono.methodGetClass(method);
         const char* className = klass ? g_mono.classGetName(klass) : nullptr;
