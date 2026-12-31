@@ -332,7 +332,7 @@ static DWORD WINAPI InitWorker(void*) {
     wchar_t runtimeDirectory[MAX_PATH]{};
     wcsncpy_s(runtimeDirectory, monoPath, _TRUNCATE);
     if (wchar_t* separator = wcsrchr(runtimeDirectory, L'\\')) {
-        *separator = L'\\0';
+        *separator = L'\0';
         SetDllDirectoryW(runtimeDirectory);
     }
 
@@ -361,7 +361,15 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         g_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mapName);
         if (g_mapping) g_shared = static_cast<GKSharedState*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(GKSharedState)));
         HANDLE thread = CreateThread(nullptr, 0, InitWorker, nullptr, 0, nullptr);
-        if (thread) CloseHandle(thread);
+        if (thread) {
+            CloseHandle(thread);
+        } else {
+            if (g_shared) {
+                InterlockedExchange(&g_shared->lastError, 7);
+                InterlockedExchange(&g_shared->status, -1);
+            }
+            SignalArmedEvent();
+        }
     }
     return TRUE;
 }
