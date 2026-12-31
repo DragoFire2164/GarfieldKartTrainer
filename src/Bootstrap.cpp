@@ -282,16 +282,19 @@ static void __cdecl MethodLeave(void*, MonoMethod* method, MonoProfilerCallConte
 
 static void InitializeMono(HMODULE module) {
     if (InterlockedCompareExchange(&g_initState, 1, 0) != 0) return;
+    if (g_shared) InterlockedExchange(&g_shared->initStage, 5);
     if (!BindMono(module)) {
         InterlockedExchange(&g_initState, -1);
         if (g_shared) { InterlockedExchange(&g_shared->status, -1); InterlockedExchange(&g_shared->lastError, 1); }
         return;
     }
+    if (g_shared) InterlockedExchange(&g_shared->initStage, 6);
     if (!g_mono.enableContext()) {
         InterlockedExchange(&g_initState, -1);
         if (g_shared) { InterlockedExchange(&g_shared->status, -1); InterlockedExchange(&g_shared->lastError, 2); }
         return;
     }
+    if (g_shared) InterlockedExchange(&g_shared->initStage, 7);
     g_profiler = g_mono.profilerCreate(nullptr);
     if (!g_profiler) {
         InterlockedExchange(&g_initState, -1);
@@ -300,6 +303,7 @@ static void InitializeMono(HMODULE module) {
     }
     g_mono.setFilter(g_profiler, CallFilter);
     g_mono.setMethodLeave(g_profiler, MethodLeave);
+    if (g_shared) InterlockedExchange(&g_shared->initStage, 8);
     InterlockedExchange(&g_initState, 2);
     if (g_shared) {
         InterlockedExchange(&g_shared->profilerReady, 1);
@@ -316,14 +320,18 @@ static void SignalArmedEvent() {
 }
 
 static DWORD WINAPI InitWorker(void*) {
-    if (g_shared) InterlockedExchange(&g_shared->status, 1);
+    if (g_shared) {
+        InterlockedExchange(&g_shared->status, 1);
+        InterlockedExchange(&g_shared->initStage, 1);
+    }
 
-    // The game is launched suspended. Preload Mono from its normal Unity data
-    // directory and install the profiler before the game's first managed call.
+    // Mono may already be loaded by Unity. Otherwise load it from the game's
+    // normal Unity data directory, then attach the profiler.
     wchar_t monoPath[MAX_PATH]{};
     if (g_shared && g_shared->monoRuntimePath[0]) {
         wcsncpy_s(monoPath, g_shared->monoRuntimePath, _TRUNCATE);
     }
+    if (g_shared) InterlockedExchange(&g_shared->initStage, 2);
     if (!monoPath[0]) {
         if (g_shared) {
             InterlockedExchange(&g_shared->lastError, 6);
@@ -340,6 +348,7 @@ static DWORD WINAPI InitWorker(void*) {
         SetDllDirectoryW(runtimeDirectory);
     }
 
+    if (g_shared) InterlockedExchange(&g_shared->initStage, 3);
     HMODULE mono = GetModuleHandleW(L"mono-2.0-bdwgc.dll");
     if (!mono) mono = LoadLibraryW(monoPath);
     if (!mono) {
@@ -351,6 +360,7 @@ static DWORD WINAPI InitWorker(void*) {
         return 0;
     }
 
+    if (g_shared) InterlockedExchange(&g_shared->initStage, 4);
     InitializeMono(mono);
     SignalArmedEvent();
     return 0;
@@ -364,6 +374,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         MakeSharedNames(GetCurrentProcessId(), mapName, sizeof(mapName) / sizeof(mapName[0]), eventName, sizeof(eventName) / sizeof(eventName[0]));
         g_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mapName);
         if (g_mapping) g_shared = static_cast<GKSharedState*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(GKSharedState)));
+        if (g_shared && g_shared->version != GK_SHARED_VERSION) {
+            InterlockedExchange(&g_shared->lastError, 8);
+            InterlockedExchange(&g_shared->status, -1);
+            SignalArmedEvent();
+            return TRUE;
+        }
         HANDLE thread = CreateThread(nullptr, 0, InitWorker, nullptr, 0, nullptr);
         if (thread) {
             CloseHandle(thread);
