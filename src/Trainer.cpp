@@ -519,25 +519,25 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Semibold");
 
         g_pathEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-            22, 143, 438, 36, hwnd, (HMENU)ID_PATH, g_instance, nullptr);
+            22, 143, 438, 36, hwnd, (HMENU)(INT_PTR)ID_PATH, g_instance, nullptr);
         g_browseButton = CreateWindowW(L"BUTTON", L"BROWSE", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            470, 143, 126, 36, hwnd, (HMENU)ID_BROWSE, g_instance, nullptr);
+            470, 143, 126, 36, hwnd, (HMENU)(INT_PTR)ID_BROWSE, g_instance, nullptr);
         g_launchButton = CreateWindowW(L"BUTTON", L"LAUNCH GAME", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            22, 190, 574, 42, hwnd, (HMENU)ID_LAUNCH, g_instance, nullptr);
+            22, 190, 574, 42, hwnd, (HMENU)(INT_PTR)ID_LAUNCH, g_instance, nullptr);
         g_status = CreateWindowW(L"STATIC", L"READY — SELECT THE GAME EXECUTABLE",
             WS_CHILD | WS_VISIBLE | SS_LEFT, 53, 270, 530, 24, hwnd, nullptr, g_instance, nullptr);
         g_detail = CreateWindowW(L"STATIC", L"Launch the game here, then enter an offline race.",
             WS_CHILD | WS_VISIBLE | SS_LEFT, 53, 296, 530, 20, hwnd, nullptr, g_instance, nullptr);
         g_cheatButtons[0] = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            22, 376, 181, 82, hwnd, (HMENU)ID_SPEED_BUTTON, g_instance, nullptr);
+            22, 376, 181, 82, hwnd, (HMENU)(INT_PTR)ID_SPEED_BUTTON, g_instance, nullptr);
         g_cheatButtons[1] = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            218, 376, 181, 82, hwnd, (HMENU)ID_FREEZE_BUTTON, g_instance, nullptr);
+            218, 376, 181, 82, hwnd, (HMENU)(INT_PTR)ID_FREEZE_BUTTON, g_instance, nullptr);
         g_cheatButtons[2] = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            414, 376, 182, 82, hwnd, (HMENU)ID_BOOST_BUTTON, g_instance, nullptr);
+            414, 376, 182, 82, hwnd, (HMENU)(INT_PTR)ID_BOOST_BUTTON, g_instance, nullptr);
         g_resetButton = CreateWindowW(L"BUTTON", L"F4   RESET ALL MODIFIERS",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 22, 472, 574, 36, hwnd, (HMENU)ID_RESET, g_instance, nullptr);
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 22, 472, 574, 36, hwnd, (HMENU)(INT_PTR)ID_RESET, g_instance, nullptr);
         g_logButton = CreateWindowW(L"BUTTON", L"OPEN LOG",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 496, 518, 100, 28, hwnd, (HMENU)ID_LOG, g_instance, nullptr);
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 496, 518, 100, 28, hwnd, (HMENU)(INT_PTR)ID_LOG, g_instance, nullptr);
 
         SendMessageW(g_pathEdit, WM_SETFONT, (WPARAM)g_fontBody, TRUE);
         SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontBody, TRUE);
