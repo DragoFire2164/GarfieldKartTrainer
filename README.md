@@ -30,7 +30,7 @@ The launcher starts the game suspended, loads the profiler bootstrap into the ga
 
 ## Status
 
-The trainer window reports whether the Mono profiler initialized and whether player/AI update hooks are running. Enter an actual race to exercise those hooks.
+The trainer window reports Mono profiler status and live Player, AI, Gearbox, and Kart hook counters. Enter an offline race to exercise those hooks.
 
 The project is built for Windows x64. Actual gameplay behavior needs validation on the installed game; the status counters indicate whether the hooks are receiving updates.
 
