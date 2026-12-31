@@ -3,6 +3,7 @@
 #include <TlHelp32.h>
 #include <CommDlg.h>
 #include <ShlObj.h>
+#include <Shellapi.h>
 #include <Psapi.h>
 #include <filesystem>
 #include <algorithm>
@@ -17,7 +18,12 @@
 
 namespace fs = std::filesystem;
 static HINSTANCE g_instance{};
-static HWND g_window{}, g_pathEdit{}, g_status{}, g_features{}, g_launchButton{};
+static HWND g_window{}, g_pathEdit{}, g_status{}, g_detail{}, g_features{}, g_launchButton{};
+static HWND g_cheatButtons[3]{}, g_browseButton{}, g_resetButton{}, g_logButton{};
+static HBRUSH g_editBrush{}, g_panelBrush{};
+static HFONT g_fontBody{}, g_fontSmall{}, g_fontTitle{}, g_fontButton{};
+static std::wstring g_logFile, g_lastStatus;
+static LONG g_lastDrawnFlags = -1;
 static HANDLE g_gameProcess{}, g_mapping{}, g_armedEvent{};
 static GKSharedState* g_shared{};
 static DWORD g_gamePid{};
@@ -26,6 +32,11 @@ static std::wstring g_configFile;
 static constexpr int ID_PATH = 1001;
 static constexpr int ID_BROWSE = 1002;
 static constexpr int ID_LAUNCH = 1003;
+static constexpr int ID_SPEED_BUTTON = 1010;
+static constexpr int ID_FREEZE_BUTTON = 1011;
+static constexpr int ID_BOOST_BUTTON = 1012;
+static constexpr int ID_RESET = 1013;
+static constexpr int ID_LOG = 1014;
 static constexpr int HK_SPEED = 1;
 static constexpr int HK_FREEZE = 2;
 static constexpr int HK_BOOST = 3;
@@ -37,7 +48,36 @@ static std::wstring GetConfigFile() {
     DWORD n = GetEnvironmentVariableW(L"APPDATA", appData, _countof(appData));
     fs::path dir = n ? fs::path(appData) / L"GarfieldKartTrainer" : fs::temp_directory_path() / L"GarfieldKartTrainer";
     std::error_code ec; fs::create_directories(dir, ec);
+    g_logFile = (dir / L"trainer.log").wstring();
     return (dir / L"settings.ini").wstring();
+}
+
+static void Log(const std::wstring& message) {
+    if (g_logFile.empty()) return;
+    HANDLE file = CreateFileW(g_logFile.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(file, &size) && size.QuadPart == 0) {
+        const wchar_t bom = 0xFEFF; DWORD written{};
+        WriteFile(file, &bom, sizeof(bom), &written, nullptr);
+    }
+    SYSTEMTIME now{}; GetLocalTime(&now);
+    wchar_t line[2048]{};
+    _snwprintf_s(line, _countof(line), _TRUNCATE, L"[%04u-%02u-%02u %02u:%02u:%02u] %s\r\n",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, message.c_str());
+    DWORD written{};
+    WriteFile(file, line, static_cast<DWORD>(wcslen(line) * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(file);
+}
+
+static void SetDetails(const std::wstring& value) {
+    if (g_detail) SetWindowTextW(g_detail, value.c_str());
+}
+
+static void RefreshControls() {
+    if (g_window) InvalidateRect(g_window, nullptr, FALSE);
+    for (HWND button : g_cheatButtons) if (button) InvalidateRect(button, nullptr, FALSE);
 }
 
 static std::wstring GetSelectedPath() {
@@ -47,6 +87,7 @@ static std::wstring GetSelectedPath() {
 }
 
 static void SetStatus(const std::wstring& value) {
+    if (value != g_lastStatus) { Log(L"STATUS: " + value); g_lastStatus = value; }
     if (g_status) SetWindowTextW(g_status, value.c_str());
 }
 
@@ -210,6 +251,7 @@ static bool LaunchGame() {
         return false;
     }
     const std::wstring path = GetSelectedPath();
+    Log(L"Launch requested: " + path);
     if (path.empty() || !fs::exists(path)) {
         MessageBoxW(g_window, L"Select Garfield Kart Furious Racing.exe first.", L"Garfield Kart Trainer", MB_ICONWARNING);
         return false;
@@ -307,38 +349,52 @@ static std::wstring MakeFeatureText() {
     return ss.str();
 }
 
+static LONG CurrentFlags() {
+    return g_shared ? InterlockedCompareExchange(&g_shared->flags, 0, 0) : 0;
+}
+
 static void UpdateUi() {
-    if (g_features) SetWindowTextW(g_features, MakeFeatureText().c_str());
-    if (!g_gameProcess) return;
+    if (!g_gameProcess) {
+        SetDetails(L"Select Launch Game to start a session. Hotkeys are global.");
+        const LONG flags = CurrentFlags();
+        if (flags != g_lastDrawnFlags) { g_lastDrawnFlags = flags; RefreshControls(); }
+        return;
+    }
     DWORD exitCode{};
     if (!GetExitCodeProcess(g_gameProcess, &exitCode) || exitCode != STILL_ACTIVE) {
-        SetStatus(L"Game closed.");
-        SetWindowTextW(g_launchButton, L"Launch Game");
+        SetStatus(L"GAME CLOSED");
+        SetDetails(L"Select Launch Game to start another session.");
+        SetWindowTextW(g_launchButton, L"LAUNCH GAME");
         CloseHandle(g_gameProcess); g_gameProcess = nullptr;
         CloseSharedObjects();
+        g_lastDrawnFlags = -1;
+        RefreshControls();
         return;
     }
     if (!g_shared) return;
-    LONG state = InterlockedCompareExchange(&g_shared->status, 0, 0);
+    const LONG state = InterlockedCompareExchange(&g_shared->status, 0, 0);
     if (state < 0) {
-        std::wstringstream ss; ss << L"Profiler initialization error (" << InterlockedCompareExchange(&g_shared->lastError, 0, 0) << L").";
-        SetStatus(ss.str());
+        const LONG error = InterlockedCompareExchange(&g_shared->lastError, 0, 0);
+        SetStatus(L"PROFILER INITIALIZATION ERROR — CODE " + std::to_wstring(error));
+        SetDetails(L"Open trainer.log for the startup trace.");
     } else if (state == 1) {
-        SetStatus(L"Bootstrap armed. Waiting for Mono runtime...");
+        SetStatus(L"BOOTSTRAP LOADED — WAITING FOR MONO");
+        SetDetails(L"Game startup is paused until the Mono hooks are ready.");
     } else if (state == 2) {
-        LONG player = InterlockedCompareExchange(&g_shared->playerTicks, 0, 0);
-        LONG ai = InterlockedCompareExchange(&g_shared->aiTicks, 0, 0);
-        LONG gearbox = InterlockedCompareExchange(&g_shared->gearboxTicks, 0, 0);
-        LONG kart = InterlockedCompareExchange(&g_shared->kartTicks, 0, 0);
-        if (player > 0) {
-            std::wstringstream ss;
-            ss << L"Hooks active | P:" << player << L" AI:" << ai
-               << L" Gear:" << gearbox << L" Kart:" << kart;
-            SetStatus(ss.str());
-        } else {
-            SetStatus(L"Profiler active. Start an offline race to activate hooks.");
-        }
+        const LONG player = InterlockedCompareExchange(&g_shared->playerTicks, 0, 0);
+        const LONG ai = InterlockedCompareExchange(&g_shared->aiTicks, 0, 0);
+        const LONG gearbox = InterlockedCompareExchange(&g_shared->gearboxTicks, 0, 0);
+        const LONG kart = InterlockedCompareExchange(&g_shared->kartTicks, 0, 0);
+        const LONG boost = InterlockedCompareExchange(&g_shared->boostTicks, 0, 0);
+        SetStatus(player > 0 ? L"HOOKS ACTIVE — PLAYER CONTROLLER DETECTED" :
+                               L"PROFILER READY — ENTER AN OFFLINE RACE");
+        std::wstringstream details;
+        details << L"Player " << player << L"   AI " << ai << L"   Gearbox " << gearbox
+                << L"   Kart " << kart << L"   Boost " << boost;
+        SetDetails(details.str());
     }
+    const LONG flags = CurrentFlags();
+    if (flags != g_lastDrawnFlags) { g_lastDrawnFlags = flags; RefreshControls(); }
 }
 
 static void HandleHotkey(int id) {
@@ -356,32 +412,176 @@ static void HandleHotkey(int id) {
     UpdateUi();
 }
 
+static constexpr COLORREF C_BG = RGB(13, 16, 22);
+static constexpr COLORREF C_PANEL = RGB(22, 28, 37);
+static constexpr COLORREF C_PANEL2 = RGB(29, 36, 47);
+static constexpr COLORREF C_ON = RGB(58, 43, 31);
+static constexpr COLORREF C_TEXT = RGB(239, 242, 247);
+static constexpr COLORREF C_MUTED = RGB(143, 154, 171);
+static constexpr COLORREF C_ACCENT = RGB(255, 157, 67);
+static constexpr COLORREF C_GREEN = RGB(100, 211, 153);
+static constexpr COLORREF C_BORDER = RGB(49, 59, 73);
+
+static void DrawRound(HDC dc, const RECT& rc, COLORREF fill, COLORREF border, int radius = 9) {
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ oldBrush = SelectObject(dc, brush), oldPen = SelectObject(dc, pen);
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(dc, oldBrush); SelectObject(dc, oldPen);
+    DeleteObject(brush); DeleteObject(pen);
+}
+
+static void DrawLabel(HDC dc, const wchar_t* text, int x, int y, int w, int h,
+                      COLORREF color, HFONT font, UINT format = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
+    RECT rc{x, y, x + w, y + h};
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, color);
+    HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+    DrawTextW(dc, text, -1, &rc, format);
+    if (old) SelectObject(dc, old);
+}
+
+static LONG CurrentFlagsForPaint() {
+    return g_shared ? InterlockedCompareExchange(&g_shared->flags, 0, 0) : 0;
+}
+
+static void PaintWindow(HWND hwnd) {
+    PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps);
+    RECT client{}; GetClientRect(hwnd, &client);
+    HBRUSH bg = CreateSolidBrush(C_BG); FillRect(dc, &client, bg); DeleteObject(bg);
+
+    DrawRound(dc, RECT{18, 16, 602, 88}, C_PANEL, C_PANEL);
+    DrawRound(dc, RECT{30, 29, 74, 73}, C_ACCENT, C_ACCENT, 8);
+    DrawLabel(dc, L"GK", 30, 29, 44, 44, C_BG, g_fontTitle, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawLabel(dc, L"GARFIELD KART", 88, 25, 280, 27, C_TEXT, g_fontTitle);
+    DrawLabel(dc, L"FURIOUS RACING  /  EXTERNAL TRAINER", 89, 51, 330, 20, C_MUTED, g_fontSmall);
+    DrawRound(dc, RECT{454, 39, 584, 65}, C_PANEL2, C_PANEL2);
+    DrawLabel(dc, L"OFFLINE MODE", 454, 39, 130, 26, C_GREEN, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    DrawLabel(dc, L"GAME EXECUTABLE", 22, 101, 250, 20, C_MUTED, g_fontSmall);
+    DrawLabel(dc, L"Select the installed game EXE. The trainer launches it with hooks ready.",
+              22, 119, 560, 18, C_MUTED, g_fontSmall);
+    DrawLabel(dc, L"SESSION STATUS", 22, 235, 240, 20, C_MUTED, g_fontSmall);
+    DrawRound(dc, RECT{18, 257, 602, 333}, C_PANEL, C_BORDER);
+    HBRUSH dot = CreateSolidBrush(g_gameProcess ? C_GREEN : C_ACCENT);
+    RECT dotRc{32, 278, 42, 288}; FillRect(dc, &dotRc, dot); DeleteObject(dot);
+
+    DrawLabel(dc, L"GAMEPLAY MODIFIERS", 22, 348, 250, 20, C_MUTED, g_fontSmall);
+    DrawLabel(dc, L"Click a card or use its hotkey while the game is focused.",
+              245, 348, 350, 20, C_MUTED, g_fontSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    DrawLabel(dc, L"F6  HIDE / SHOW WINDOW", 22, 520, 390, 18, C_MUTED, g_fontSmall);
+    EndPaint(hwnd, &ps);
+}
+
+static void DrawButton(const DRAWITEMSTRUCT* item) {
+    if (!item || !item->hwndItem) return;
+    HDC dc = item->hDC; RECT rc = item->rcItem;
+    const int id = static_cast<int>(item->CtlID);
+    const bool pressed = (item->itemState & ODS_SELECTED) != 0;
+    if (id == ID_LAUNCH) {
+        DrawRound(dc, rc, pressed ? RGB(222, 128, 48) : C_ACCENT, C_ACCENT, 9);
+        DrawLabel(dc, L"LAUNCH GAME", rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                  C_BG, g_fontButton, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+    if (id == ID_BROWSE || id == ID_RESET || id == ID_LOG) {
+        wchar_t label[128]{}; GetWindowTextW(item->hwndItem, label, _countof(label));
+        DrawRound(dc, rc, pressed ? C_ON : C_PANEL2, C_BORDER, 8);
+        DrawLabel(dc, label, rc.left + 6, rc.top, rc.right - rc.left - 12, rc.bottom - rc.top,
+                  id == ID_RESET ? C_TEXT : C_MUTED, g_fontButton, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+    const LONG flags = CurrentFlagsForPaint();
+    LONG bit{}; const wchar_t* key = L""; const wchar_t* title = L""; const wchar_t* sub = L"";
+    if (id == ID_SPEED_BUTTON) { bit = GK_CHEAT_SPEED; key = L"F1"; title = L"SPEED x2"; sub = L"Double speed + acceleration"; }
+    if (id == ID_FREEZE_BUTTON) { bit = GK_CHEAT_FREEZE_AI; key = L"F2"; title = L"FREEZE AI"; sub = L"Stop rival karts"; }
+    if (id == ID_BOOST_BUTTON) { bit = GK_CHEAT_BOOST; key = L"F3"; title = L"FULL BOOST"; sub = L"Keep boost charge full"; }
+    const bool enabled = (flags & bit) != 0;
+    DrawRound(dc, rc, enabled ? C_ON : C_PANEL2, enabled ? C_ACCENT : C_BORDER, 9);
+    DrawLabel(dc, key, rc.left + 13, rc.top + 7, 42, 18, C_ACCENT, g_fontButton);
+    DrawLabel(dc, enabled ? L"ON" : L"OFF", rc.right - 58, rc.top + 7, 42, 18,
+              enabled ? C_GREEN : C_MUTED, g_fontSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    DrawLabel(dc, title, rc.left + 13, rc.top + 28, rc.right - rc.left - 26, 22, C_TEXT, g_fontButton);
+    DrawLabel(dc, sub, rc.left + 13, rc.top + 52, rc.right - rc.left - 26, 17, C_MUTED, g_fontSmall);
+}
+
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
-        CreateWindowW(L"STATIC", L"GARFIELD KART  /  EXTERNAL TRAINER", WS_CHILD | WS_VISIBLE, 16, 14, 390, 24, hwnd, nullptr, g_instance, nullptr);
-        CreateWindowW(L"STATIC", L"Game executable", WS_CHILD | WS_VISIBLE, 16, 52, 110, 22, hwnd, nullptr, g_instance, nullptr);
-        g_pathEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 16, 76, 320, 25, hwnd, (HMENU)ID_PATH, g_instance, nullptr);
-        CreateWindowW(L"BUTTON", L"Browse", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 345, 76, 70, 25, hwnd, (HMENU)ID_BROWSE, g_instance, nullptr);
-        g_launchButton = CreateWindowW(L"BUTTON", L"Launch Game", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 113, 399, 32, hwnd, (HMENU)ID_LAUNCH, g_instance, nullptr);
-        g_status = CreateWindowW(L"STATIC", L"Select the game executable and launch it here.", WS_CHILD | WS_VISIBLE, 16, 156, 399, 36, hwnd, nullptr, g_instance, nullptr);
-        g_features = CreateWindowW(L"STATIC", L"F1  Speed x2: OFF\r\nF2  Freeze AI: OFF\r\nF3  Unlimited boost: OFF\r\nF4  Reset all cheats\r\nF6  Hide / show trainer",
-                                  WS_CHILD | WS_VISIBLE, 16, 198, 399, 100, hwnd, nullptr, g_instance, nullptr);
-        RegisterHotKey(hwnd, HK_SPEED, MOD_NOREPEAT, VK_F1);
-        RegisterHotKey(hwnd, HK_FREEZE, MOD_NOREPEAT, VK_F2);
-        RegisterHotKey(hwnd, HK_BOOST, MOD_NOREPEAT, VK_F3);
-        RegisterHotKey(hwnd, HK_RESET, MOD_NOREPEAT, VK_F4);
-        RegisterHotKey(hwnd, HK_OVERLAY, MOD_NOREPEAT, VK_F6);
+        g_editBrush = CreateSolidBrush(C_PANEL2); g_panelBrush = CreateSolidBrush(C_PANEL);
+        g_fontBody = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        g_fontSmall = CreateFontW(-12, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        g_fontTitle = CreateFontW(-21, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Semibold");
+        g_fontButton = CreateFontW(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Semibold");
+
+        g_pathEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            22, 143, 438, 36, hwnd, (HMENU)ID_PATH, g_instance, nullptr);
+        g_browseButton = CreateWindowW(L"BUTTON", L"BROWSE", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            470, 143, 126, 36, hwnd, (HMENU)ID_BROWSE, g_instance, nullptr);
+        g_launchButton = CreateWindowW(L"BUTTON", L"LAUNCH GAME", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            22, 190, 574, 42, hwnd, (HMENU)ID_LAUNCH, g_instance, nullptr);
+        g_status = CreateWindowW(L"STATIC", L"READY — SELECT THE GAME EXECUTABLE",
+            WS_CHILD | WS_VISIBLE | SS_LEFT, 53, 270, 530, 24, hwnd, nullptr, g_instance, nullptr);
+        g_detail = CreateWindowW(L"STATIC", L"Launch the game here, then enter an offline race.",
+            WS_CHILD | WS_VISIBLE | SS_LEFT, 53, 296, 530, 20, hwnd, nullptr, g_instance, nullptr);
+        g_cheatButtons[0] = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            22, 376, 181, 82, hwnd, (HMENU)ID_SPEED_BUTTON, g_instance, nullptr);
+        g_cheatButtons[1] = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            218, 376, 181, 82, hwnd, (HMENU)ID_FREEZE_BUTTON, g_instance, nullptr);
+        g_cheatButtons[2] = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            414, 376, 182, 82, hwnd, (HMENU)ID_BOOST_BUTTON, g_instance, nullptr);
+        g_resetButton = CreateWindowW(L"BUTTON", L"F4   RESET ALL MODIFIERS",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 22, 472, 574, 36, hwnd, (HMENU)ID_RESET, g_instance, nullptr);
+        g_logButton = CreateWindowW(L"BUTTON", L"OPEN LOG",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 496, 518, 100, 28, hwnd, (HMENU)ID_LOG, g_instance, nullptr);
+
+        SendMessageW(g_pathEdit, WM_SETFONT, (WPARAM)g_fontBody, TRUE);
+        SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontBody, TRUE);
+        SendMessageW(g_detail, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+        SendMessageW(g_pathEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(10, 10));
+
+        const bool hk1 = RegisterHotKey(hwnd, HK_SPEED, MOD_NOREPEAT, VK_F1) != FALSE;
+        const bool hk2 = RegisterHotKey(hwnd, HK_FREEZE, MOD_NOREPEAT, VK_F2) != FALSE;
+        const bool hk3 = RegisterHotKey(hwnd, HK_BOOST, MOD_NOREPEAT, VK_F3) != FALSE;
+        const bool hk4 = RegisterHotKey(hwnd, HK_RESET, MOD_NOREPEAT, VK_F4) != FALSE;
+        const bool hk6 = RegisterHotKey(hwnd, HK_OVERLAY, MOD_NOREPEAT, VK_F6) != FALSE;
+        Log(L"Hotkeys registered: F1=" + std::to_wstring(hk1) + L" F2=" + std::to_wstring(hk2) +
+            L" F3=" + std::to_wstring(hk3) + L" F4=" + std::to_wstring(hk4) + L" F6=" + std::to_wstring(hk6));
+        if (!hk1 || !hk2 || !hk3 || !hk4 || !hk6)
+            SetStatus(L"A HOTKEY IS ALREADY IN USE — USE THE BUTTONS OR OPEN THE LOG");
+
         SetTimer(hwnd, 1, 250, nullptr);
         wchar_t saved[MAX_PATH * 4]{};
         GetPrivateProfileStringW(L"Game", L"Path", L"", saved, _countof(saved), g_configFile.c_str());
         if (*saved) SetWindowTextW(g_pathEdit, saved);
         return 0;
     }
+    case WM_PAINT: PaintWindow(hwnd); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam; SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, (HWND)lParam == g_status ? C_TEXT : C_MUTED);
+        SetBkColor(dc, C_PANEL); return (LRESULT)g_panelBrush;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wParam; SetTextColor(dc, C_TEXT); SetBkColor(dc, C_PANEL2);
+        return (LRESULT)g_editBrush;
+    }
+    case WM_DRAWITEM: DrawButton((const DRAWITEMSTRUCT*)lParam); return TRUE;
     case WM_COMMAND:
-        if (LOWORD(wParam) == ID_BROWSE) BrowseGame();
-        else if (LOWORD(wParam) == ID_LAUNCH) LaunchGame();
-        return 0;
+        switch (LOWORD(wParam)) {
+        case ID_BROWSE: BrowseGame(); break;
+        case ID_LAUNCH: LaunchGame(); break;
+        case ID_SPEED_BUTTON: ToggleCheat(GK_CHEAT_SPEED); break;
+        case ID_FREEZE_BUTTON: ToggleCheat(GK_CHEAT_FREEZE_AI); break;
+        case ID_BOOST_BUTTON: ToggleCheat(GK_CHEAT_BOOST); break;
+        case ID_RESET: if (g_shared) InterlockedExchange(&g_shared->flags, 0); SetStatus(L"ALL MODIFIERS DISABLED"); break;
+        case ID_LOG: ShellExecuteW(hwnd, L"open", g_logFile.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+        }
+        UpdateUi(); RefreshControls(); return 0;
     case WM_HOTKEY: HandleHotkey((int)wParam); return 0;
     case WM_TIMER: UpdateUi(); return 0;
     case WM_CLOSE:
@@ -393,6 +593,9 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         UnregisterHotKey(hwnd, HK_BOOST); UnregisterHotKey(hwnd, HK_RESET); UnregisterHotKey(hwnd, HK_OVERLAY);
         CloseSharedObjects();
         if (g_gameProcess) CloseHandle(g_gameProcess);
+        if (g_editBrush) DeleteObject(g_editBrush); if (g_panelBrush) DeleteObject(g_panelBrush);
+        if (g_fontBody) DeleteObject(g_fontBody); if (g_fontSmall) DeleteObject(g_fontSmall);
+        if (g_fontTitle) DeleteObject(g_fontTitle); if (g_fontButton) DeleteObject(g_fontButton);
         PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -401,16 +604,29 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     g_instance = instance;
     g_configFile = GetConfigFile();
-    WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.hInstance = instance; wc.lpfnWndProc = WindowProc;
-    wc.lpszClassName = L"GarfieldKartTrainerWindow"; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1); wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    if (!RegisterClassExW(&wc)) return 1;
-    g_window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName,
-        L"Garfield Kart Trainer", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        80, 80, 450, 390, nullptr, nullptr, instance, nullptr);
-    if (!g_window) return 2;
+    Log(L"Garfield Kart Trainer launched.");
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc); wc.hInstance = instance; wc.lpfnWndProc = WindowProc;
+    wc.lpszClassName = L"GarfieldKartTrainerWindowV2";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!RegisterClassExW(&wc)) {
+        Log(L"RegisterClassExW failed: " + std::to_wstring(GetLastError()));
+        return 1;
+    }
+    g_window = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"Garfield Kart Trainer",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+        80, 80, 640, 600, nullptr, nullptr, instance, nullptr);
+    if (!g_window) {
+        Log(L"CreateWindowExW failed: " + std::to_wstring(GetLastError()));
+        return 2;
+    }
     ShowWindow(g_window, show); UpdateWindow(g_window);
     MSG message{};
-    while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message); DispatchMessageW(&message);
+    }
     return (int)message.wParam;
 }
