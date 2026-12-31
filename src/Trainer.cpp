@@ -108,16 +108,10 @@ static std::wstring ProcessModulePath(HANDLE process, const wchar_t* moduleName)
     return result;
 }
 
-static uintptr_t RemoteLoadLibraryAddress(HANDLE process) {
-    auto localProc = reinterpret_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
+static uintptr_t RemoteLdrLoadDllAddress(HANDLE process) {
+    HMODULE localNtdll = GetModuleHandleW(L"ntdll.dll");
+    auto localProc = localNtdll ? reinterpret_cast<uintptr_t>(GetProcAddress(localNtdll, "LdrLoadDll")) : 0;
     if (!localProc) return 0;
-    HMODULE localOwner{};
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(localProc), &localOwner)) return 0;
-    wchar_t ownerPath[MAX_PATH]{};
-    if (!GetModuleFileNameW(localOwner, ownerPath, _countof(ownerPath))) return 0;
-    const wchar_t* ownerName = wcsrchr(ownerPath, L'\\');
-    ownerName = ownerName ? ownerName + 1 : ownerPath;
 
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetProcessId(process));
     if (snapshot == INVALID_HANDLE_VALUE) return 0;
@@ -125,7 +119,7 @@ static uintptr_t RemoteLoadLibraryAddress(HANDLE process) {
     uintptr_t remoteBase = 0;
     if (Module32FirstW(snapshot, &entry)) {
         do {
-            if (_wcsicmp(entry.szModule, ownerName) == 0) {
+            if (_wcsicmp(entry.szModule, L"ntdll.dll") == 0) {
                 remoteBase = reinterpret_cast<uintptr_t>(entry.modBaseAddr);
                 break;
             }
@@ -133,68 +127,126 @@ static uintptr_t RemoteLoadLibraryAddress(HANDLE process) {
     }
     CloseHandle(snapshot);
     if (!remoteBase) return 0;
-    const uintptr_t rva = localProc - reinterpret_cast<uintptr_t>(localOwner);
+
+    // ntdll is mapped in every native Windows process before its first thread
+    // runs. Resolve the export by RVA so this also works before kernel32 loads.
+    const uintptr_t rva = localProc - reinterpret_cast<uintptr_t>(localNtdll);
     return remoteBase + rva;
 }
+
+#pragma pack(push, 1)
+struct RemoteUnicodeString64 {
+    USHORT length;
+    USHORT maximumLength;
+    ULONG padding;
+    ULONGLONG buffer;
+};
+#pragma pack(pop)
+static_assert(sizeof(RemoteUnicodeString64) == 16, "Unexpected x64 UNICODE_STRING layout");
 
 static bool InjectBootstrap(HANDLE process, const std::wstring& dllPath) {
     g_injectFailureStep = 0;
     g_injectWinError = 0;
-    const SIZE_T bytes = (dllPath.size() + 1) * sizeof(wchar_t);
-    void* remoteString = VirtualAllocEx(process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remoteString) {
-        g_injectFailureStep = 1; g_injectWinError = GetLastError(); return false;
+    if (dllPath.empty() || dllPath.size() > 30000) {
+        g_injectFailureStep = 1; g_injectWinError = ERROR_INVALID_PARAMETER; return false;
     }
 
-    SIZE_T written{};
-    if (!WriteProcessMemory(process, remoteString, dllPath.c_str(), bytes, &written) || written != bytes) {
+    const uintptr_t remoteLdrLoadDll = RemoteLdrLoadDllAddress(process);
+    if (!remoteLdrLoadDll) {
         g_injectFailureStep = 2; g_injectWinError = GetLastError();
-        VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false;
+        return false;
     }
 
-    // A newly-created Unity process may not have loaded Kernel32 yet. Keep
-    // checking until the target's actual LoadLibraryW address is available.
-    uintptr_t remoteLoadLibrary = 0;
-    for (int attempt = 0; attempt < 160 && !remoteLoadLibrary; ++attempt) {
-        remoteLoadLibrary = RemoteLoadLibraryAddress(process);
-        if (!remoteLoadLibrary) Sleep(50);
+    // The initial game thread is suspended. A tiny x64 stub invokes ntdll's
+    // LdrLoadDll directly, avoiding the need for kernel32/LoadLibraryW to have
+    // been initialized in the target process yet.
+    std::vector<BYTE> code = {
+        0x48, 0x83, 0xEC, 0x28,             // sub rsp, 28h (x64 shadow space/alignment)
+        0x48, 0x31, 0xC9,                   // xor rcx, rcx (SearchPath = nullptr)
+        0x48, 0x31, 0xD2,                   // xor rdx, rdx (DllCharacteristics = nullptr)
+        0x49, 0xB8,                         // mov r8, imm64 (UNICODE_STRING*)
+        0,0,0,0,0,0,0,0,
+        0x49, 0xB9,                         // mov r9, imm64 (module handle output*)
+        0,0,0,0,0,0,0,0,
+        0x48, 0xB8,                         // mov rax, imm64 (LdrLoadDll)
+        0,0,0,0,0,0,0,0,
+        0xFF, 0xD0,                         // call rax
+        0x48, 0x83, 0xC4, 0x28,             // add rsp, 28h
+        0xC3                                // ret
+    };
+
+    constexpr SIZE_T codeCapacity = 64;
+    const SIZE_T unicodeOffset = codeCapacity;
+    const SIZE_T pathOffset = unicodeOffset + sizeof(RemoteUnicodeString64);
+    const SIZE_T pathBytes = (dllPath.size() + 1) * sizeof(wchar_t);
+    const SIZE_T moduleOutOffset = pathOffset + pathBytes;
+    const SIZE_T totalBytes = moduleOutOffset + sizeof(ULONGLONG);
+
+    BYTE* remoteBlock = static_cast<BYTE*>(VirtualAllocEx(
+        process, nullptr, totalBytes, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!remoteBlock) {
+        g_injectFailureStep = 3; g_injectWinError = GetLastError(); return false;
     }
-    if (!remoteLoadLibrary) {
-        g_injectFailureStep = 3; g_injectWinError = GetLastError();
-        VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false;
+
+    const uintptr_t remoteBase = reinterpret_cast<uintptr_t>(remoteBlock);
+    const uintptr_t remoteUnicode = remoteBase + unicodeOffset;
+    const uintptr_t remotePath = remoteBase + pathOffset;
+    const uintptr_t remoteModuleOut = remoteBase + moduleOutOffset;
+    auto write64 = [&code](SIZE_T offset, ULONGLONG value) {
+        std::memcpy(code.data() + offset, &value, sizeof(value));
+    };
+    write64(13, remoteUnicode);
+    write64(23, remoteModuleOut);
+    write64(33, remoteLdrLoadDll);
+
+    RemoteUnicodeString64 unicode{};
+    unicode.length = static_cast<USHORT>(dllPath.size() * sizeof(wchar_t));
+    unicode.maximumLength = static_cast<USHORT>(pathBytes);
+    unicode.buffer = remotePath;
+    const ULONGLONG emptyModule = 0;
+    SIZE_T written{};
+
+    bool wrote = WriteProcessMemory(process, remoteBlock, code.data(), code.size(), &written) && written == code.size();
+    wrote = wrote && WriteProcessMemory(process, remoteBlock + unicodeOffset, &unicode, sizeof(unicode), &written) && written == sizeof(unicode);
+    wrote = wrote && WriteProcessMemory(process, remoteBlock + pathOffset, dllPath.c_str(), pathBytes, &written) && written == pathBytes;
+    wrote = wrote && WriteProcessMemory(process, remoteBlock + moduleOutOffset, &emptyModule, sizeof(emptyModule), &written) && written == sizeof(emptyModule);
+    if (!wrote || !FlushInstructionCache(process, remoteBlock, code.size())) {
+        g_injectFailureStep = 4; g_injectWinError = GetLastError();
+        VirtualFreeEx(process, remoteBlock, 0, MEM_RELEASE); return false;
     }
 
     HANDLE remoteThread = CreateRemoteThread(process, nullptr, 0,
-        reinterpret_cast<LPTHREAD_START_ROUTINE>(remoteLoadLibrary), remoteString, 0, nullptr);
+        reinterpret_cast<LPTHREAD_START_ROUTINE>(remoteBlock), nullptr, 0, nullptr);
     if (!remoteThread) {
-        g_injectFailureStep = 4; g_injectWinError = GetLastError();
-        VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false;
+        g_injectFailureStep = 5; g_injectWinError = GetLastError();
+        VirtualFreeEx(process, remoteBlock, 0, MEM_RELEASE); return false;
     }
 
     const DWORD waitResult = WaitForSingleObject(remoteThread, 20000);
     if (waitResult != WAIT_OBJECT_0) {
-        g_injectFailureStep = 5; g_injectWinError = (waitResult == WAIT_FAILED) ? GetLastError() : WAIT_TIMEOUT;
+        g_injectFailureStep = 6; g_injectWinError = (waitResult == WAIT_FAILED) ? GetLastError() : WAIT_TIMEOUT;
         CloseHandle(remoteThread);
-        // The target may still be reading this path. The caller terminates it.
+        // Caller terminates the process; keep the remote block valid until then.
         return false;
     }
 
-    DWORD loadResult = 0;
-    GetExitCodeThread(remoteThread, &loadResult);
+    DWORD ntStatusBits = 0;
+    const bool gotExit = GetExitCodeThread(remoteThread, &ntStatusBits) != FALSE;
     CloseHandle(remoteThread);
-    if (!loadResult) {
-        g_injectFailureStep = 6; g_injectWinError = ERROR_MOD_NOT_FOUND;
-        VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false;
+    ULONGLONG remoteModule = 0;
+    SIZE_T read = 0;
+    const bool gotModule = ReadProcessMemory(process, remoteBlock + moduleOutOffset, &remoteModule,
+                                              sizeof(remoteModule), &read) && read == sizeof(remoteModule);
+    VirtualFreeEx(process, remoteBlock, 0, MEM_RELEASE);
+    if (!gotExit || static_cast<LONG>(ntStatusBits) < 0 || !gotModule || remoteModule == 0) {
+        g_injectFailureStep = 7;
+        g_injectWinError = gotExit ? static_cast<DWORD>(ntStatusBits) : GetLastError();
+        return false;
     }
 
-    bool loaded = false;
-    for (int attempt = 0; attempt < 40 && !loaded; ++attempt) {
-        loaded = !ProcessModulePath(process, L"GarfieldKartBootstrap.dll").empty();
-        if (!loaded) Sleep(50);
-    }
-    VirtualFreeEx(process, remoteString, 0, MEM_RELEASE);
-    if (!loaded) {
-        g_injectFailureStep = 7; g_injectWinError = GetLastError(); return false;
+    const std::wstring loadedPath = ProcessModulePath(process, L"GarfieldKartBootstrap.dll");
+    if (loadedPath.empty()) {
+        g_injectFailureStep = 8; g_injectWinError = ERROR_MOD_NOT_FOUND; return false;
     }
     return true;
 }
@@ -328,7 +380,7 @@ static bool LaunchGame() {
     std::vector<wchar_t> environment = BuildGameEnvironment();
     // Let Windows finish the initial loader setup. The bootstrap is injected
     // immediately after process creation and preloads the game's Mono runtime.
-    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT;
+    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
     if (!CreateProcessW(path.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE, creationFlags,
                         environment.data(), workingDir.c_str(), &si, &pi)) {
         std::wstringstream ss; ss << L"Windows could not start the game. Error: " << GetLastError();
@@ -350,22 +402,32 @@ static bool LaunchGame() {
               << L", Windows error " << g_injectWinError << L"). Game was closed.";
         Log(error.str()); SetStatus(error.str()); return false;
     }
-    // The bootstrap signals this event after preloading Mono and attempting
-    // profiler registration. The game can keep starting while the launcher waits.
-    const DWORD initWait = WaitForSingleObject(g_armedEvent, 10000);
+    // Keep Unity's entry thread suspended until Mono's profiler is installed.
+    const DWORD initWait = WaitForSingleObject(g_armedEvent, 15000);
     const DWORD waitError = (initWait == WAIT_FAILED) ? GetLastError() : 0;
-    Log(L"Profiler initialization wait result: " + std::to_wstring(initWait) +
+    Log(L"Pre-start profiler wait result: " + std::to_wstring(initWait) +
         L", Windows error: " + std::to_wstring(waitError));
 
     const LONG initStatus = InterlockedCompareExchange(&g_shared->status, 0, 0);
     const LONG stage = InterlockedCompareExchange(&g_shared->initStage, 0, 0);
     const LONG error = InterlockedCompareExchange(&g_shared->lastError, 0, 0);
+
+    // Resume even when profiler setup fails, so the user can still play normally.
+    if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+        const DWORD resumeError = GetLastError();
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseSharedObjects();
+        CloseHandle(pi.hProcess); g_gameProcess = nullptr;
+        SetStatus(L"Could not resume game process. Windows error: " + std::to_wstring(resumeError));
+        return false;
+    }
     CloseHandle(pi.hThread);
     WritePrivateProfileStringW(L"Game", L"Path", path.c_str(), g_configFile.c_str());
     SetWindowTextW(g_launchButton, L"GAME LAUNCHED");
 
     if (initWait != WAIT_OBJECT_0) {
-        SetStatus(L"PROFILER STARTUP WAIT FAILED — GAME RUNNING");
+        SetStatus(L"PROFILER STARTUP WAIT FAILED — GAME STARTED");
         SetDetails(L"Wait result " + std::to_wstring(initWait) + L", stage " +
                    std::to_wstring(stage) + L", error " + std::to_wstring(error) +
                    L". Open Log for diagnostics.");
