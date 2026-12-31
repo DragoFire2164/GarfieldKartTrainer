@@ -293,8 +293,9 @@ static VOID CALLBACK OnDllNotification(ULONG reason, const GkLdrNotificationData
     if (reason != 1 || !data || !data->Loaded.BaseDllName || !data->Loaded.BaseDllName->Buffer) return;
     const UNICODE_STRING* baseName = data->Loaded.BaseDllName;
     constexpr wchar_t expected[] = L"mono-2.0-bdwgc.dll";
-    constexpr USHORT expectedBytes = (USHORT)((_countof(expected) - 1) * sizeof(wchar_t));
-    if (baseName->Length == expectedBytes && _wcsnicmp(baseName->Buffer, expected, _countof(expected) - 1) == 0) {
+    constexpr size_t expectedChars = (sizeof(expected) / sizeof(expected[0])) - 1;
+    constexpr USHORT expectedBytes = (USHORT)(expectedChars * sizeof(wchar_t));
+    if (baseName->Length == expectedBytes && _wcsnicmp(baseName->Buffer, expected, expectedChars) == 0) {
         // Do not call Mono while the Windows loader lock is held.
         HANDLE worker = CreateThread(nullptr, 0, InitializeMonoWorker, data->Loaded.DllBase, 0, nullptr);
         if (worker) CloseHandle(worker);
@@ -318,7 +319,7 @@ static DWORD WINAPI InitWorker(void*) {
     // If Mono was already mapped as a static dependency, initialize before the suspended game thread resumes.
     if (HMODULE mono = GetModuleHandleW(L"mono-2.0-bdwgc.dll")) InitializeMono(mono);
     wchar_t mapName[96], eventName[96];
-    MakeSharedNames(GetCurrentProcessId(), mapName, _countof(mapName), eventName, _countof(eventName));
+    MakeSharedNames(GetCurrentProcessId(), mapName, sizeof(mapName) / sizeof(mapName[0]), eventName, sizeof(eventName) / sizeof(eventName[0]));
     HANDLE armed = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
     if (armed) { SetEvent(armed); CloseHandle(armed); }
     return 0;
@@ -329,7 +330,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         g_self = instance;
         DisableThreadLibraryCalls(instance);
         wchar_t mapName[96], eventName[96];
-        MakeSharedNames(GetCurrentProcessId(), mapName, _countof(mapName), eventName, _countof(eventName));
+        MakeSharedNames(GetCurrentProcessId(), mapName, sizeof(mapName) / sizeof(mapName[0]), eventName, sizeof(eventName) / sizeof(eventName[0]));
         g_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mapName);
         if (g_mapping) g_shared = static_cast<GKSharedState*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(GKSharedState)));
         HANDLE thread = CreateThread(nullptr, 0, InitWorker, nullptr, 0, nullptr);
