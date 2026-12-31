@@ -303,59 +303,52 @@ static void InitializeMono(HMODULE module) {
     }
 }
 
-// NTDLL loader notification API: fires before the newly loaded module's DllMain.
-struct GkLdrLoadedData {
-    ULONG Flags;
-    PCUNICODE_STRING FullDllName;
-    PCUNICODE_STRING BaseDllName;
-    PVOID DllBase;
-    ULONG SizeOfImage;
-};
-union GkLdrNotificationData {
-    GkLdrLoadedData Loaded;
-    GkLdrLoadedData Unloaded;
-};
-using GkLdrNotificationFn = VOID(CALLBACK*)(ULONG, const GkLdrNotificationData*, PVOID);
-using GkLdrRegisterFn = NTSTATUS(NTAPI*)(ULONG, GkLdrNotificationFn, PVOID, PVOID*);
-
-static DWORD WINAPI InitializeMonoWorker(void* parameter) {
-    InitializeMono(static_cast<HMODULE>(parameter));
-    return 0;
-}
-
-static VOID CALLBACK OnDllNotification(ULONG reason, const GkLdrNotificationData* data, PVOID) {
-    if (reason != 1 || !data || !data->Loaded.BaseDllName || !data->Loaded.BaseDllName->Buffer) return;
-    const UNICODE_STRING* baseName = data->Loaded.BaseDllName;
-    constexpr wchar_t expected[] = L"mono-2.0-bdwgc.dll";
-    constexpr size_t expectedChars = (sizeof(expected) / sizeof(expected[0])) - 1;
-    constexpr USHORT expectedBytes = (USHORT)(expectedChars * sizeof(wchar_t));
-    if (baseName->Length == expectedBytes && _wcsnicmp(baseName->Buffer, expected, expectedChars) == 0) {
-        // Do not call Mono while the Windows loader lock is held.
-        HANDLE worker = CreateThread(nullptr, 0, InitializeMonoWorker, data->Loaded.DllBase, 0, nullptr);
-        if (worker) CloseHandle(worker);
-    }
+static void SignalArmedEvent() {
+    wchar_t mapName[96], eventName[96];
+    MakeSharedNames(GetCurrentProcessId(), mapName, sizeof(mapName) / sizeof(mapName[0]),
+                    eventName, sizeof(eventName) / sizeof(eventName[0]));
+    HANDLE armed = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
+    if (armed) { SetEvent(armed); CloseHandle(armed); }
 }
 
 static DWORD WINAPI InitWorker(void*) {
     if (g_shared) InterlockedExchange(&g_shared->status, 1);
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    auto reg = ntdll ? reinterpret_cast<GkLdrRegisterFn>(GetProcAddress(ntdll, "LdrRegisterDllNotification")) : nullptr;
-    if (!reg) {
-        if (g_shared) { InterlockedExchange(&g_shared->status, -1); InterlockedExchange(&g_shared->lastError, 4); }
+
+    // The game is launched suspended. Preload Mono from its normal Unity data
+    // directory and install the profiler before the game's first managed call.
+    wchar_t monoPath[MAX_PATH]{};
+    if (g_shared && g_shared->monoRuntimePath[0]) {
+        wcsncpy_s(monoPath, g_shared->monoRuntimePath, _TRUNCATE);
+    }
+    if (!monoPath[0]) {
+        if (g_shared) {
+            InterlockedExchange(&g_shared->lastError, 6);
+            InterlockedExchange(&g_shared->status, -1);
+        }
+        SignalArmedEvent();
         return 0;
     }
-    PVOID cookie = nullptr;
-    NTSTATUS status = reg(0, OnDllNotification, nullptr, &cookie);
-    if (status < 0) {
-        if (g_shared) { InterlockedExchange(&g_shared->status, -1); InterlockedExchange(&g_shared->lastError, 5); }
+
+    wchar_t runtimeDirectory[MAX_PATH]{};
+    wcsncpy_s(runtimeDirectory, monoPath, _TRUNCATE);
+    if (wchar_t* separator = wcsrchr(runtimeDirectory, L'\\')) {
+        *separator = L'\\0';
+        SetDllDirectoryW(runtimeDirectory);
+    }
+
+    HMODULE mono = GetModuleHandleW(L"mono-2.0-bdwgc.dll");
+    if (!mono) mono = LoadLibraryW(monoPath);
+    if (!mono) {
+        if (g_shared) {
+            InterlockedExchange(&g_shared->lastError, (LONG)GetLastError());
+            InterlockedExchange(&g_shared->status, -1);
+        }
+        SignalArmedEvent();
         return 0;
     }
-    // If Mono was already mapped as a static dependency, initialize before the suspended game thread resumes.
-    if (HMODULE mono = GetModuleHandleW(L"mono-2.0-bdwgc.dll")) InitializeMono(mono);
-    wchar_t mapName[96], eventName[96];
-    MakeSharedNames(GetCurrentProcessId(), mapName, sizeof(mapName) / sizeof(mapName[0]), eventName, sizeof(eventName) / sizeof(eventName[0]));
-    HANDLE armed = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
-    if (armed) { SetEvent(armed); CloseHandle(armed); }
+
+    InitializeMono(mono);
+    SignalArmedEvent();
     return 0;
 }
 
