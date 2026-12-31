@@ -1,0 +1,44 @@
+name: Build Windows trainer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build trainer and bootstrap DLL
+        shell: cmd
+        run: |
+          if not exist dist mkdir dist
+          cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /W4 src\Trainer.cpp /Fe:dist\GarfieldKartTrainer.exe /link /SUBSYSTEM:WINDOWS Comdlg32.lib Shell32.lib Psapi.lib
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /W4 /LD src\Bootstrap.cpp /Fe:dist\GarfieldKartBootstrap.dll /link /DLL
+          if errorlevel 1 exit /b 1
+
+      - name: Package trainer
+        shell: pwsh
+        run: |
+          Copy-Item README.md dist/README.txt
+          Compress-Archive -Path dist/GarfieldKartTrainer.exe,dist/GarfieldKartBootstrap.dll,dist/README.txt -DestinationPath dist/GarfieldKartTrainer.zip -Force
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: GarfieldKartTrainer-Windows-x64
+          path: dist/GarfieldKartTrainer.zip
+          if-no-files-found: error
+          retention-days: 30
