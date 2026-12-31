@@ -7,6 +7,7 @@
 #include <Psapi.h>
 #include <filesystem>
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <sstream>
