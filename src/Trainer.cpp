@@ -142,8 +142,9 @@ static std::vector<wchar_t> BuildGameEnvironment() {
     LPWCH current = GetEnvironmentStringsW();
     if (current) {
         for (const wchar_t* p = current; *p; p += wcslen(p) + 1) {
-            const wchar_t* eq = wcschr(p, L'=');
-            const std::wstring key = eq ? std::wstring(p, eq) : std::wstring(p);
+            const wchar_t* keyStart = p;
+            const wchar_t* eq = wcschr(p + (p[0] == L'=' ? 1 : 0), L'=');
+            const std::wstring key = eq ? std::wstring(keyStart, eq) : std::wstring(p);
             if (_wcsicmp(key.c_str(), L"SteamAppId") != 0 &&
                 _wcsicmp(key.c_str(), L"SteamGameId") != 0) {
                 entries.emplace_back(p);
@@ -159,7 +160,9 @@ static std::vector<wchar_t> BuildGameEnvironment() {
         const size_t bEq = b.find(L'=');
         const std::wstring aKey = a.substr(0, aEq);
         const std::wstring bKey = b.substr(0, bEq);
-        return _wcsicmp(aKey.c_str(), bKey.c_str()) < 0;
+        const int keyCompare = _wcsicmp(aKey.c_str(), bKey.c_str());
+        if (keyCompare != 0) return keyCompare < 0;
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
     });
 
     std::vector<wchar_t> block;
