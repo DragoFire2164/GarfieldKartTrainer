@@ -28,6 +28,8 @@ static LONG g_lastDrawnFlags = -1;
 static HANDLE g_gameProcess{}, g_mapping{}, g_armedEvent{};
 static GKSharedState* g_shared{};
 static DWORD g_gamePid{};
+static DWORD g_injectFailureStep{};
+static DWORD g_injectWinError{};
 static bool g_hidden{};
 static std::wstring g_configFile;
 static constexpr int ID_PATH = 1001;
@@ -136,28 +138,65 @@ static uintptr_t RemoteLoadLibraryAddress(HANDLE process) {
 }
 
 static bool InjectBootstrap(HANDLE process, const std::wstring& dllPath) {
+    g_injectFailureStep = 0;
+    g_injectWinError = 0;
     const SIZE_T bytes = (dllPath.size() + 1) * sizeof(wchar_t);
     void* remoteString = VirtualAllocEx(process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remoteString) return false;
-    SIZE_T written{};
-    bool ok = WriteProcessMemory(process, remoteString, dllPath.c_str(), bytes, &written) && written == bytes;
-    if (!ok) { VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false; }
+    if (!remoteString) {
+        g_injectFailureStep = 1; g_injectWinError = GetLastError(); return false;
+    }
 
-    uintptr_t remoteLoadLibrary = RemoteLoadLibraryAddress(process);
-    if (!remoteLoadLibrary) { VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false; }
+    SIZE_T written{};
+    if (!WriteProcessMemory(process, remoteString, dllPath.c_str(), bytes, &written) || written != bytes) {
+        g_injectFailureStep = 2; g_injectWinError = GetLastError();
+        VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false;
+    }
+
+    // A newly-created Unity process may not have loaded Kernel32 yet. Keep
+    // checking until the target's actual LoadLibraryW address is available.
+    uintptr_t remoteLoadLibrary = 0;
+    for (int attempt = 0; attempt < 160 && !remoteLoadLibrary; ++attempt) {
+        remoteLoadLibrary = RemoteLoadLibraryAddress(process);
+        if (!remoteLoadLibrary) Sleep(50);
+    }
+    if (!remoteLoadLibrary) {
+        g_injectFailureStep = 3; g_injectWinError = GetLastError();
+        VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false;
+    }
+
     HANDLE remoteThread = CreateRemoteThread(process, nullptr, 0,
         reinterpret_cast<LPTHREAD_START_ROUTINE>(remoteLoadLibrary), remoteString, 0, nullptr);
-    if (!remoteThread) { VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false; }
-    const DWORD waitResult = WaitForSingleObject(remoteThread, 15000);
-    CloseHandle(remoteThread);
+    if (!remoteThread) {
+        g_injectFailureStep = 4; g_injectWinError = GetLastError();
+        VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false;
+    }
+
+    const DWORD waitResult = WaitForSingleObject(remoteThread, 20000);
     if (waitResult != WAIT_OBJECT_0) {
-        // The caller terminates the suspended game process on failure. Leave the
-        // remote string allocated until process exit if LoadLibrary may still use it.
+        g_injectFailureStep = 5; g_injectWinError = (waitResult == WAIT_FAILED) ? GetLastError() : WAIT_TIMEOUT;
+        CloseHandle(remoteThread);
+        // The target may still be reading this path. The caller terminates it.
         return false;
     }
-    ok = !ProcessModulePath(process, L"GarfieldKartBootstrap.dll").empty();
+
+    DWORD loadResult = 0;
+    GetExitCodeThread(remoteThread, &loadResult);
+    CloseHandle(remoteThread);
+    if (!loadResult) {
+        g_injectFailureStep = 6; g_injectWinError = ERROR_MOD_NOT_FOUND;
+        VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false;
+    }
+
+    bool loaded = false;
+    for (int attempt = 0; attempt < 40 && !loaded; ++attempt) {
+        loaded = !ProcessModulePath(process, L"GarfieldKartBootstrap.dll").empty();
+        if (!loaded) Sleep(50);
+    }
     VirtualFreeEx(process, remoteString, 0, MEM_RELEASE);
-    return ok;
+    if (!loaded) {
+        g_injectFailureStep = 7; g_injectWinError = GetLastError(); return false;
+    }
+    return true;
 }
 
 static bool CreateSharedObjects(DWORD pid, const std::wstring& monoRuntimePath) {
@@ -287,7 +326,9 @@ static bool LaunchGame() {
     mutableCommand.push_back(L'\0');
     const std::wstring workingDir = fs::path(path).parent_path().wstring();
     std::vector<wchar_t> environment = BuildGameEnvironment();
-    DWORD creationFlags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    // Let Windows complete the target's initial loader pass. InjectBootstrap
+    // waits for Kernel32/LoadLibraryW to appear before creating its remote thread.
+    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT;
     if (!CreateProcessW(path.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE, creationFlags,
                         environment.data(), workingDir.c_str(), &si, &pi)) {
         std::wstringstream ss; ss << L"Windows could not start the game. Error: " << GetLastError();
@@ -304,7 +345,10 @@ static bool LaunchGame() {
     if (!InjectBootstrap(pi.hProcess, dllPath.wstring())) {
         TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseSharedObjects();
         CloseHandle(pi.hProcess); g_gameProcess = nullptr;
-        SetStatus(L"Bootstrap injection failed. Game was closed safely."); return false;
+        std::wstringstream error;
+        error << L"Bootstrap injection failed (step " << g_injectFailureStep
+              << L", Windows error " << g_injectWinError << L"). Game was closed.";
+        Log(error.str()); SetStatus(error.str()); return false;
     }
     DWORD wait = WaitForSingleObject(g_armedEvent, 15000);
     const LONG initStatus = g_shared ? InterlockedCompareExchange(&g_shared->status, 0, 0) : -1;
@@ -317,11 +361,11 @@ static bool LaunchGame() {
         SetStatus(ss.str());
         return false;
     }
-    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     WritePrivateProfileStringW(L"Game", L"Path", path.c_str(), g_configFile.c_str());
     SetWindowTextW(g_launchButton, L"Game launched");
     SetStatus(L"Mono profiler ready. Start an offline race.");
+    Log(L"Bootstrap loaded and Mono profiler initialized.");
     return true;
 }
 
