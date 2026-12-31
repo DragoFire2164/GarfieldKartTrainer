@@ -105,10 +105,14 @@ static bool InjectBootstrap(HANDLE process, const std::wstring& dllPath) {
     HANDLE remoteThread = CreateRemoteThread(process, nullptr, 0,
         reinterpret_cast<LPTHREAD_START_ROUTINE>(remoteLoadLibrary), remoteString, 0, nullptr);
     if (!remoteThread) { VirtualFreeEx(process, remoteString, 0, MEM_RELEASE); return false; }
-    WaitForSingleObject(remoteThread, 15000);
-    DWORD exitCode{};
-    ok = GetExitCodeThread(remoteThread, &exitCode) && exitCode != 0;
+    const DWORD waitResult = WaitForSingleObject(remoteThread, 15000);
     CloseHandle(remoteThread);
+    if (waitResult != WAIT_OBJECT_0) {
+        // The caller terminates the suspended game process on failure. Leave the
+        // remote string allocated until process exit if LoadLibrary may still use it.
+        return false;
+    }
+    ok = !ProcessModulePath(process, L"GarfieldKartBootstrap.dll").empty();
     VirtualFreeEx(process, remoteString, 0, MEM_RELEASE);
     return ok;
 }
@@ -133,28 +137,36 @@ static void CloseSharedObjects() {
 }
 
 static std::vector<wchar_t> BuildGameEnvironment() {
-    std::vector<wchar_t> block;
+    std::vector<std::wstring> entries;
     LPWCH current = GetEnvironmentStringsW();
     if (current) {
         for (const wchar_t* p = current; *p; p += wcslen(p) + 1) {
             const wchar_t* eq = wcschr(p, L'=');
-            bool skip = false;
-            if (eq) {
-                std::wstring key(p, eq);
-                if (_wcsicmp(key.c_str(), L"SteamAppId") == 0 || _wcsicmp(key.c_str(), L"SteamGameId") == 0)
-                    skip = true;
-            }
-            if (!skip) {
-                block.insert(block.end(), p, p + wcslen(p) + 1);
+            const std::wstring key = eq ? std::wstring(p, eq) : std::wstring(p);
+            if (_wcsicmp(key.c_str(), L"SteamAppId") != 0 &&
+                _wcsicmp(key.c_str(), L"SteamGameId") != 0) {
+                entries.emplace_back(p);
             }
         }
         FreeEnvironmentStringsW(current);
     }
-    const wchar_t steamApp[] = L"SteamAppId=1085510";
-    const wchar_t steamGame[] = L"SteamGameId=1085510";
-    block.insert(block.end(), steamApp, steamApp + _countof(steamApp));
-    block.insert(block.end(), steamGame, steamGame + _countof(steamGame));
-    block.push_back(L'\0');
+    entries.emplace_back(L"SteamAppId=1085510");
+    entries.emplace_back(L"SteamGameId=1085510");
+
+    std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
+        const size_t aEq = a.find(L'=');
+        const size_t bEq = b.find(L'=');
+        const std::wstring aKey = a.substr(0, aEq);
+        const std::wstring bKey = b.substr(0, bEq);
+        return _wcsicmp(aKey.c_str(), bKey.c_str()) < 0;
+    });
+
+    std::vector<wchar_t> block;
+    for (const auto& entry : entries) {
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back(L'\\0');
+    }
+    block.push_back(L'\\0');
     return block;
 }
 
