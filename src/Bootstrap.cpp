@@ -147,6 +147,12 @@ static void CaptureSpeedFields(MonoObject* gearbox) {
 static void ApplySpeed(MonoObject* gearbox, bool enabled) {
     if (!gearbox) return;
     if (gearbox != g_lastPlayerGearbox) {
+        // A kart swap can leave the previous gearbox holding doubled values.
+        // Restore its captured fields before switching the tracked player kart.
+        if (g_lastPlayerGearbox && g_speedWasOn) {
+            for (auto& state : g_speedFields)
+                if (state.available) SetFloatField(g_lastPlayerGearbox, state.field, state.original);
+        }
         g_lastPlayerGearbox = gearbox;
         g_speedWasOn = false;
     }
