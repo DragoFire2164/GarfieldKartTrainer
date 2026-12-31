@@ -350,22 +350,28 @@ static bool LaunchGame() {
               << L", Windows error " << g_injectWinError << L"). Game was closed.";
         Log(error.str()); SetStatus(error.str()); return false;
     }
-    DWORD wait = WaitForSingleObject(g_armedEvent, 15000);
-    const LONG initStatus = g_shared ? InterlockedCompareExchange(&g_shared->status, 0, 0) : -1;
-    if (wait != WAIT_OBJECT_0 || initStatus != 2) {
-        const LONG error = g_shared ? InterlockedCompareExchange(&g_shared->lastError, 0, 0) : -1;
-        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseSharedObjects();
-        CloseHandle(pi.hProcess); g_gameProcess = nullptr;
-        std::wstringstream ss;
-        ss << L"Mono profiler initialization failed (code " << error << L"). Game closed safely.";
-        SetStatus(ss.str());
-        return false;
-    }
+    // Do not hold startup hostage to Mono initialization. Unity can take longer
+    // than 15 seconds to bring up its runtime; keep the game alive and monitor
+    // the bootstrap's shared status asynchronously in UpdateUi().
     CloseHandle(pi.hThread);
     WritePrivateProfileStringW(L"Game", L"Path", path.c_str(), g_configFile.c_str());
-    SetWindowTextW(g_launchButton, L"Game launched");
-    SetStatus(L"Mono profiler ready. Start an offline race.");
-    Log(L"Bootstrap loaded and Mono profiler initialized.");
+    SetWindowTextW(g_launchButton, L"GAME LAUNCHED");
+
+    const LONG initStatus = InterlockedCompareExchange(&g_shared->status, 0, 0);
+    const LONG stage = InterlockedCompareExchange(&g_shared->initStage, 0, 0);
+    const LONG error = InterlockedCompareExchange(&g_shared->lastError, 0, 0);
+    if (initStatus == 2) {
+        SetStatus(L"MONO PROFILER READY — START AN OFFLINE RACE");
+        Log(L"Bootstrap loaded and Mono profiler initialized.");
+    } else if (initStatus < 0) {
+        SetStatus(L"PROFILER STARTUP ERROR — CODE " + std::to_wstring(error));
+        SetDetails(L"Startup stage " + std::to_wstring(stage) + L". Open Log for diagnostics.");
+        Log(L"Profiler startup error " + std::to_wstring(error) + L", stage " + std::to_wstring(stage));
+    } else {
+        SetStatus(L"GAME LAUNCHED — WAITING FOR MONO PROFILER");
+        SetDetails(L"Bootstrap stage " + std::to_wstring(stage) + L". The game will remain open.");
+        Log(L"Bootstrap DLL loaded; waiting for Mono initialization.");
+    }
     return true;
 }
 
@@ -420,11 +426,13 @@ static void UpdateUi() {
     const LONG state = InterlockedCompareExchange(&g_shared->status, 0, 0);
     if (state < 0) {
         const LONG error = InterlockedCompareExchange(&g_shared->lastError, 0, 0);
+        const LONG stage = InterlockedCompareExchange(&g_shared->initStage, 0, 0);
         SetStatus(L"PROFILER INITIALIZATION ERROR — CODE " + std::to_wstring(error));
-        SetDetails(L"Open trainer.log for the startup trace.");
-    } else if (state == 1) {
-        SetStatus(L"BOOTSTRAP LOADED — WAITING FOR MONO");
-        SetDetails(L"Game startup is paused until the Mono hooks are ready.");
+        SetDetails(L"Startup stage " + std::to_wstring(stage) + L". Open Log for diagnostics.");
+    } else if (state == 0 || state == 1) {
+        const LONG stage = InterlockedCompareExchange(&g_shared->initStage, 0, 0);
+        SetStatus(L"GAME RUNNING — WAITING FOR MONO PROFILER");
+        SetDetails(L"Bootstrap stage " + std::to_wstring(stage) + L". Game remains open while it initializes.");
     } else if (state == 2) {
         const LONG player = InterlockedCompareExchange(&g_shared->playerTicks, 0, 0);
         const LONG ai = InterlockedCompareExchange(&g_shared->aiTicks, 0, 0);
