@@ -1,0 +1,1 @@
+Build revision 2: link the Windows trainer against User32.lib.
