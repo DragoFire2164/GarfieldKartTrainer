@@ -118,7 +118,7 @@ static bool InjectBootstrap(HANDLE process, const std::wstring& dllPath) {
     return ok;
 }
 
-static bool CreateSharedObjects(DWORD pid) {
+static bool CreateSharedObjects(DWORD pid, const std::wstring& monoRuntimePath) {
     wchar_t mappingName[96], eventName[96];
     MakeSharedNames(pid, mappingName, _countof(mappingName), eventName, _countof(eventName));
     g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(GKSharedState), mappingName);
@@ -127,6 +127,8 @@ static bool CreateSharedObjects(DWORD pid) {
     if (!g_shared) return false;
     ZeroMemory(g_shared, sizeof(*g_shared));
     g_shared->version = GK_SHARED_VERSION;
+    if (monoRuntimePath.empty() || monoRuntimePath.size() >= _countof(g_shared->monoRuntimePath)) return false;
+    wcsncpy_s(g_shared->monoRuntimePath, monoRuntimePath.c_str(), _TRUNCATE);
     g_armedEvent = CreateEventW(nullptr, TRUE, FALSE, eventName);
     return g_armedEvent != nullptr;
 }
@@ -174,6 +176,34 @@ static std::vector<wchar_t> BuildGameEnvironment() {
     return block;
 }
 
+static fs::path FindMonoRuntime(const fs::path& gameExe) {
+    const fs::path gameDir = gameExe.parent_path();
+    const fs::path runtimeRelative =
+        fs::path(L"MonoBleedingEdge") / L"EmbedRuntime" / L"mono-2.0-bdwgc.dll";
+
+    const fs::path namedData = gameDir / (gameExe.stem().wstring() + L"_Data") / runtimeRelative;
+    std::error_code ec;
+    if (fs::is_regular_file(namedData, ec)) return namedData;
+
+    // Unity sometimes uses a data-folder name that differs slightly from the EXE.
+    ec.clear();
+    for (fs::directory_iterator it(gameDir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_directory(ec)) continue;
+        const std::wstring folder = it->path().filename().wstring();
+        if (folder.size() >= 5 && folder.compare(folder.size() - 5, 5, L"_Data") == 0) {
+            const fs::path candidate = it->path() / runtimeRelative;
+            ec.clear();
+            if (fs::is_regular_file(candidate, ec)) return candidate;
+        }
+        ec.clear();
+    }
+
+    const fs::path besideData = gameDir / runtimeRelative;
+    ec.clear();
+    if (fs::is_regular_file(besideData, ec)) return besideData;
+    return {};
+}
+
 static bool LaunchGame() {
     if (g_gameProcess && WaitForSingleObject(g_gameProcess, 0) == WAIT_TIMEOUT) {
         SetStatus(L"Game is already running through this trainer.");
@@ -187,6 +217,15 @@ static bool LaunchGame() {
     if (_wcsicmp(fs::path(path).filename().c_str(), L"Garfield Kart Furious Racing.exe") != 0) {
         if (MessageBoxW(g_window, L"The selected file is not named Garfield Kart Furious Racing.exe. Launch it anyway?",
                         L"Check game executable", MB_ICONQUESTION | MB_YESNO) != IDYES) return false;
+    }
+
+    const fs::path monoRuntime = FindMonoRuntime(fs::path(path));
+    if (monoRuntime.empty()) {
+        MessageBoxW(g_window,
+            L"Could not find mono-2.0-bdwgc.dll under the game's *_Data\\MonoBleedingEdge\\EmbedRuntime folder. Verify the game files.",
+            L"Mono runtime not found", MB_ICONERROR);
+        SetStatus(L"Mono runtime DLL not found in the Unity game data folder.");
+        return false;
     }
 
     wchar_t selfPath[MAX_PATH]{};
@@ -214,7 +253,7 @@ static bool LaunchGame() {
 
     g_gamePid = pi.dwProcessId;
     g_gameProcess = pi.hProcess;
-    if (!CreateSharedObjects(g_gamePid)) {
+    if (!CreateSharedObjects(g_gamePid, monoRuntime.wstring())) {
         TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); g_gameProcess = nullptr;
         SetStatus(L"Could not create trainer shared memory."); return false;
     }
@@ -223,17 +262,22 @@ static bool LaunchGame() {
         CloseHandle(pi.hProcess); g_gameProcess = nullptr;
         SetStatus(L"Bootstrap injection failed. Game was closed safely."); return false;
     }
-    DWORD wait = WaitForSingleObject(g_armedEvent, 10000);
-    if (wait != WAIT_OBJECT_0) {
+    DWORD wait = WaitForSingleObject(g_armedEvent, 15000);
+    const LONG initStatus = g_shared ? InterlockedCompareExchange(&g_shared->status, 0, 0) : -1;
+    if (wait != WAIT_OBJECT_0 || initStatus != 2) {
+        const LONG error = g_shared ? InterlockedCompareExchange(&g_shared->lastError, 0, 0) : -1;
         TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseSharedObjects();
         CloseHandle(pi.hProcess); g_gameProcess = nullptr;
-        SetStatus(L"Profiler bootstrap did not arm. Game was closed; see README troubleshooting."); return false;
+        std::wstringstream ss;
+        ss << L"Mono profiler initialization failed (code " << error << L"). Game closed safely.";
+        SetStatus(ss.str());
+        return false;
     }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     WritePrivateProfileStringW(L"Game", L"Path", path.c_str(), g_configFile.c_str());
     SetWindowTextW(g_launchButton, L"Game launched");
-    SetStatus(L"Injected. Waiting for Mono profiler startup...");
+    SetStatus(L"Mono profiler ready. Start an offline race.");
     return true;
 }
 
