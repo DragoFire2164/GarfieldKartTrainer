@@ -349,20 +349,19 @@ static DWORD WINAPI InitWorker(void*) {
     }
 
     if (g_shared) InterlockedExchange(&g_shared->initStage, 3);
-    // Do not LoadLibrary the embedded Mono runtime ourselves. Unity must load
-    // and initialize its own Mono instance; preloading the DLL here can create
-    // a second, uninitialized runtime and makes mono_profiler_create fail.
-    // Wait for Unity's module to appear, then attach to that existing instance.
-    if (g_shared) InterlockedExchange(&g_shared->initStage, 3);
-    HMODULE mono = nullptr;
-    for (DWORD elapsed = 0; elapsed < 120000; elapsed += 50) {
-        mono = GetModuleHandleW(L"mono-2.0-bdwgc.dll");
-        if (mono) break;
-        Sleep(50);
-    }
+
+    // Load the game's exact embedded Mono DLL before Unity starts its managed
+    // runtime. The trainer injects this bootstrap immediately after process
+    // creation; registering the profiler before mono_jit_init_version lets
+    // Mono instrument gameplay methods when they are first JIT-compiled.
+    // Loading the same DLL by its absolute game-data path does not create a
+    // second runtime: Unity subsequently uses the already loaded module.
+    HMODULE mono = GetModuleHandleW(L"mono-2.0-bdwgc.dll");
+    if (!mono) mono = LoadLibraryW(monoPath);
     if (!mono) {
+        const DWORD error = GetLastError();
         if (g_shared) {
-            InterlockedExchange(&g_shared->lastError, ERROR_TIMEOUT);
+            InterlockedExchange(&g_shared->lastError, error ? (LONG)error : ERROR_MOD_NOT_FOUND);
             InterlockedExchange(&g_shared->initStage, 9);
             InterlockedExchange(&g_shared->status, -1);
         }
