@@ -326,9 +326,9 @@ static bool LaunchGame() {
     mutableCommand.push_back(L'\0');
     const std::wstring workingDir = fs::path(path).parent_path().wstring();
     std::vector<wchar_t> environment = BuildGameEnvironment();
-    // Let Windows complete the target's initial loader pass. InjectBootstrap
-    // waits for Kernel32/LoadLibraryW to appear before creating its remote thread.
-    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT;
+    // Start suspended so the bootstrap can preload Mono and register the profiler
+    // before Unity runs any managed startup code.
+    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
     if (!CreateProcessW(path.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE, creationFlags,
                         environment.data(), workingDir.c_str(), &si, &pi)) {
         std::wstringstream ss; ss << L"Windows could not start the game. Error: " << GetLastError();
@@ -350,27 +350,47 @@ static bool LaunchGame() {
               << L", Windows error " << g_injectWinError << L"). Game was closed.";
         Log(error.str()); SetStatus(error.str()); return false;
     }
-    // Do not hold startup hostage to Mono initialization. Unity can take longer
-    // than 15 seconds to bring up its runtime; keep the game alive and monitor
-    // the bootstrap's shared status asynchronously in UpdateUi().
-    CloseHandle(pi.hThread);
-    WritePrivateProfileStringW(L"Game", L"Path", path.c_str(), g_configFile.c_str());
-    SetWindowTextW(g_launchButton, L"GAME LAUNCHED");
+    // Keep the primary thread suspended while the bootstrap preloads Mono and
+    // installs the profiler. Its event is signalled on both success and failure.
+    const DWORD initWait = WaitForSingleObject(g_armedEvent, 15000);
+    const DWORD waitError = (initWait == WAIT_FAILED) ? GetLastError() : 0;
+    Log(L"Profiler pre-start wait result: " + std::to_wstring(initWait) +
+        L", Windows error: " + std::to_wstring(waitError));
 
     const LONG initStatus = InterlockedCompareExchange(&g_shared->status, 0, 0);
     const LONG stage = InterlockedCompareExchange(&g_shared->initStage, 0, 0);
     const LONG error = InterlockedCompareExchange(&g_shared->lastError, 0, 0);
-    if (initStatus == 2) {
+
+    // Do not strand the game in a suspended state if profiler setup reports an error.
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        const DWORD resumeError = GetLastError();
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseSharedObjects();
+        CloseHandle(pi.hProcess); g_gameProcess = nullptr;
+        SetStatus(L"Could not resume game process. Windows error: " + std::to_wstring(resumeError));
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    WritePrivateProfileStringW(L"Game", L"Path", path.c_str(), g_configFile.c_str());
+    SetWindowTextW(g_launchButton, L"GAME LAUNCHED");
+
+    if (initWait != WAIT_OBJECT_0) {
+        SetStatus(L"PROFILER STARTUP WAIT FAILED — GAME STARTED");
+        SetDetails(L"Wait result " + std::to_wstring(initWait) + L", stage " +
+                   std::to_wstring(stage) + L", error " + std::to_wstring(error) +
+                   L". Open Log for diagnostics.");
+    } else if (initStatus == 2) {
         SetStatus(L"MONO PROFILER READY — START AN OFFLINE RACE");
-        Log(L"Bootstrap loaded and Mono profiler initialized.");
+        Log(L"Bootstrap loaded and Mono profiler initialized before game startup.");
     } else if (initStatus < 0) {
         SetStatus(L"PROFILER STARTUP ERROR — CODE " + std::to_wstring(error));
         SetDetails(L"Startup stage " + std::to_wstring(stage) + L". Open Log for diagnostics.");
         Log(L"Profiler startup error " + std::to_wstring(error) + L", stage " + std::to_wstring(stage));
     } else {
-        SetStatus(L"GAME LAUNCHED — WAITING FOR MONO PROFILER");
-        SetDetails(L"Bootstrap stage " + std::to_wstring(stage) + L". The game will remain open.");
-        Log(L"Bootstrap DLL loaded; waiting for Mono initialization.");
+        SetStatus(L"GAME LAUNCHED — PROFILER NOT CONFIRMED");
+        SetDetails(L"Bootstrap stage " + std::to_wstring(stage) + L". Open Log for diagnostics.");
+        Log(L"Bootstrap DLL loaded but profiler readiness was not confirmed.");
     }
     return true;
 }
