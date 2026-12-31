@@ -289,18 +289,18 @@ static void InitializeMono(HMODULE module) {
         return;
     }
     if (g_shared) InterlockedExchange(&g_shared->initStage, 6);
-    if (!g_mono.enableContext()) {
-        InterlockedExchange(&g_initState, -1);
-        if (g_shared) { InterlockedExchange(&g_shared->status, -1); InterlockedExchange(&g_shared->lastError, 2); }
-        return;
-    }
-    if (g_shared) InterlockedExchange(&g_shared->initStage, 7);
     g_profiler = g_mono.profilerCreate(nullptr);
     if (!g_profiler) {
         InterlockedExchange(&g_initState, -1);
         if (g_shared) { InterlockedExchange(&g_shared->status, -1); InterlockedExchange(&g_shared->lastError, 3); }
         return;
     }
+    if (!g_mono.enableContext()) {
+        InterlockedExchange(&g_initState, -1);
+        if (g_shared) { InterlockedExchange(&g_shared->status, -1); InterlockedExchange(&g_shared->lastError, 2); }
+        return;
+    }
+    if (g_shared) InterlockedExchange(&g_shared->initStage, 7);
     g_mono.setFilter(g_profiler, CallFilter);
     g_mono.setMethodLeave(g_profiler, MethodLeave);
     if (g_shared) InterlockedExchange(&g_shared->initStage, 8);
