@@ -2,7 +2,7 @@
 #include <Windows.h>
 #include <stdio.h>
 
-static constexpr DWORD GK_SHARED_VERSION = 2;
+static constexpr DWORD GK_SHARED_VERSION = 3;
 enum : LONG {
     GK_CHEAT_SPEED = 1 << 0,
     GK_CHEAT_FREEZE_AI = 1 << 1,
@@ -20,6 +20,7 @@ struct GKSharedState {
     volatile LONG gearboxTicks;
     volatile LONG kartTicks;
     volatile LONG lastError;
+    volatile LONG initStage;           // 0=not started, 1=worker, 2=path, 3=loading Mono, 4=Mono loaded, 5=API bind, 6=context, 7=profiler, 8=callbacks
     wchar_t monoRuntimePath[MAX_PATH];
 };
 
