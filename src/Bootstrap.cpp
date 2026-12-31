@@ -184,7 +184,7 @@ static int __cdecl CallFilter(void*, MonoMethod* method) {
         (std::strcmp(className, "KartHumanController") == 0 && isFrameMethod) ||
         (isAiClass && isFrameMethod) ||
         (std::strcmp(className, "KartArcadeGearBox") == 0 && isUpdate) ||
-        (std::strcmp(className, "Kart") == 0 && isFrameMethod));
+        (std::strcmp(className, "Kart") == 0 && isFrameMethod);
     return shouldInstrument ? ((1 << 3) | (1 << 4)) : 0; // LEAVE | LEAVE_CONTEXT
 }
 
