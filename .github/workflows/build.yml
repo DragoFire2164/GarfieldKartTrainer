@@ -29,16 +29,31 @@ jobs:
           cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /W4 /LD src\Bootstrap.cpp /Fe:dist\GarfieldKartBootstrap.dll /link /DLL
           if errorlevel 1 exit /b 1
 
-      - name: Package trainer
+      - name: Prepare and verify release files
         shell: pwsh
         run: |
           Copy-Item README.md dist/README.txt
-          Compress-Archive -Path dist/GarfieldKartTrainer.exe,dist/GarfieldKartBootstrap.dll,dist/README.txt -DestinationPath dist/GarfieldKartTrainer.zip -Force
+          $files = @("dist/GarfieldKartTrainer.exe", "dist/GarfieldKartBootstrap.dll", "dist/README.txt")
+          foreach ($file in $files) {
+            if (!(Test-Path $file -PathType Leaf)) { throw "Missing build output: $file" }
+          }
+          foreach ($file in @("dist/GarfieldKartTrainer.exe", "dist/GarfieldKartBootstrap.dll")) {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $file))
+            $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+            if ([BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) {
+              throw "Build output is not Windows x64: $file"
+            }
+          }
 
+      # Upload the three files directly. Do not create an inner ZIP here:
+      # GitHub Actions already packages artifacts as a ZIP download.
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
           name: GarfieldKartTrainer-Windows-x64
-          path: dist/GarfieldKartTrainer.zip
+          path: |
+            dist/GarfieldKartTrainer.exe
+            dist/GarfieldKartBootstrap.dll
+            dist/README.txt
           if-no-files-found: error
           retention-days: 30
