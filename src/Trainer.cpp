@@ -110,30 +110,37 @@ static std::wstring ProcessModulePath(HANDLE process, const wchar_t* moduleName)
 
 static uintptr_t RemoteLdrLoadDllAddress(HANDLE process) {
     HMODULE localNtdll = GetModuleHandleW(L"ntdll.dll");
-    auto localProc = localNtdll ? reinterpret_cast<uintptr_t>(GetProcAddress(localNtdll, "LdrLoadDll")) : 0;
-    if (!localProc) return 0;
+    const uintptr_t localBase = reinterpret_cast<uintptr_t>(localNtdll);
+    const uintptr_t localProc = localNtdll
+        ? reinterpret_cast<uintptr_t>(GetProcAddress(localNtdll, "LdrLoadDll")) : 0;
+    if (!localBase || !localProc) return 0;
 
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetProcessId(process));
-    if (snapshot == INVALID_HANDLE_VALUE) return 0;
-    MODULEENTRY32W entry{}; entry.dwSize = sizeof(entry);
-    uintptr_t remoteBase = 0;
-    if (Module32FirstW(snapshot, &entry)) {
-        do {
-            if (_wcsicmp(entry.szModule, L"ntdll.dll") == 0) {
-                remoteBase = reinterpret_cast<uintptr_t>(entry.modBaseAddr);
-                break;
-            }
-        } while (Module32NextW(snapshot, &entry));
-    }
-    CloseHandle(snapshot);
-    if (!remoteBase) return 0;
+    // A CREATE_SUSPENDED process has not run its user-mode loader yet, so
+    // Toolhelp/PSAPI module enumeration is expected to return an empty list.
+    // Native x64 Windows processes map the system ntdll image at the same
+    // system-wide address. Verify that the target has the same image and code
+    // bytes before using the local export address in the remote process.
+    IMAGE_DOS_HEADER remoteDos{};
+    SIZE_T read = 0;
+    if (!ReadProcessMemory(process, reinterpret_cast<const void*>(localBase),
+                           &remoteDos, sizeof(remoteDos), &read) ||
+        read != sizeof(remoteDos) || remoteDos.e_magic != IMAGE_DOS_SIGNATURE ||
+        remoteDos.e_lfanew <= 0 || remoteDos.e_lfanew > 0x100000) return 0;
 
-    // ntdll is mapped in every native Windows process before its first thread
-    // runs. Resolve the export by RVA so this also works before kernel32 loads.
-    const uintptr_t rva = localProc - reinterpret_cast<uintptr_t>(localNtdll);
-    return remoteBase + rva;
+    DWORD signature = 0;
+    if (!ReadProcessMemory(process,
+            reinterpret_cast<const void*>(localBase + static_cast<uintptr_t>(remoteDos.e_lfanew)),
+            &signature, sizeof(signature), &read) ||
+        read != sizeof(signature) || signature != IMAGE_NT_SIGNATURE) return 0;
+
+    BYTE localCode[16]{}, remoteCode[16]{};
+    std::memcpy(localCode, reinterpret_cast<const void*>(localProc), sizeof(localCode));
+    if (!ReadProcessMemory(process, reinterpret_cast<const void*>(localProc),
+                           remoteCode, sizeof(remoteCode), &read) ||
+        read != sizeof(remoteCode) || std::memcmp(localCode, remoteCode, sizeof(localCode)) != 0)
+        return 0;
+    return localProc;
 }
-
 #pragma pack(push, 1)
 struct RemoteUnicodeString64 {
     USHORT length;
@@ -151,11 +158,7 @@ static bool InjectBootstrap(HANDLE process, const std::wstring& dllPath) {
         g_injectFailureStep = 1; g_injectWinError = ERROR_INVALID_PARAMETER; return false;
     }
 
-    uintptr_t remoteLdrLoadDll = 0;
-    for (int attempt = 0; attempt < 100 && !remoteLdrLoadDll; ++attempt) {
-        remoteLdrLoadDll = RemoteLdrLoadDllAddress(process);
-        if (!remoteLdrLoadDll) Sleep(20);
-    }
+    const uintptr_t remoteLdrLoadDll = RemoteLdrLoadDllAddress(process);
     if (!remoteLdrLoadDll) {
         g_injectFailureStep = 2;
         g_injectWinError = GetLastError() ? GetLastError() : ERROR_MOD_NOT_FOUND;
