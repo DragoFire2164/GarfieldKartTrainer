@@ -23,8 +23,18 @@ The ZIP contains `GarfieldKartTrainer.exe`, `GarfieldKartBootstrap.dll`, and thi
 1. Extract the ZIP. Keep the EXE and DLL together.
 2. Start Steam.
 3. Run `GarfieldKartTrainer.exe`.
-4. Browse to the installed `Garfield Kart Furious Racing.exe` and click **Launch Game**.
-5. Enter an offline race and use the hotkeys.
+4. Select the installed `Garfield Kart Furious Racing.exe` and click **Launch Game** in the trainer.
+5. Enter an offline race. Use the three control cards or the global F1–F3 hotkeys.
+
+Do not start the game separately through Steam after opening the trainer. The game must be launched with the trainer so its Mono hooks are installed before managed gameplay starts.
+
+## Diagnostics
+
+The window shows live Player, AI, Gearbox, Kart, and Boost callback counters. **Open Log** opens:
+
+`%APPDATA%\GarfieldKartTrainer\trainer.log`
+
+The log records launch, bootstrap, profiler, and hotkey status. If a modifier does not activate, check whether the corresponding callback counter increases during an offline race.
 
 The launcher starts the game suspended, loads the profiler bootstrap into the game process, then resumes the game. It does not replace the game executable or managed assemblies.
 
