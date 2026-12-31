@@ -17,6 +17,8 @@ struct GKSharedState {
     volatile LONG playerTicks;
     volatile LONG aiTicks;
     volatile LONG boostTicks;
+    volatile LONG gearboxTicks;
+    volatile LONG kartTicks;
     volatile LONG lastError;
 };
 
