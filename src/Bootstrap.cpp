@@ -123,6 +123,8 @@ struct FloatFieldState {
 };
 
 static MonoObject* g_lastPlayerGearbox{};
+static MonoObject* g_lastPlayerKart{};
+static MonoClassField* g_boostChargeField{};
 static bool g_speedWasOn{};
 static FloatFieldState g_speedFields[] = {
     {"MaxSpeed"},
@@ -162,15 +164,27 @@ static void ApplySpeed(MonoObject* gearbox, bool enabled) {
 static int __cdecl CallFilter(void*, MonoMethod* method) {
     if (!method || !g_mono.methodGetClass || !g_mono.methodGetName) return 0;
     const char* methodName = g_mono.methodGetName(method);
-    if (!methodName || std::strcmp(methodName, "Update") != 0) return 0;
+    if (!methodName) return 0;
     MonoClass* klass = g_mono.methodGetClass(method);
     const char* className = klass ? g_mono.classGetName(klass) : nullptr;
     if (!className) return 0;
-    if (std::strcmp(className, "KartHumanController") == 0 ||
-        std::strcmp(className, "GkRacingAI") == 0) {
-        return (1 << 3) | (1 << 4); // LEAVE | LEAVE_CONTEXT
-    }
-    return 0;
+
+    const bool isUpdate = std::strcmp(methodName, "Update") == 0;
+    const bool isFixedUpdate = std::strcmp(methodName, "FixedUpdate") == 0;
+    const bool shouldInstrument =
+        (std::strcmp(className, "KartHumanController") == 0 && isUpdate) ||
+        (std::strcmp(className, "GkRacingAI") == 0 && isUpdate) ||
+        (std::strcmp(className, "KartArcadeGearBox") == 0 && isUpdate) ||
+        (std::strcmp(className, "Kart") == 0 && (isUpdate || isFixedUpdate));
+    return shouldInstrument ? ((1 << 3) | (1 << 4)) : 0; // LEAVE | LEAVE_CONTEXT
+}
+
+static void ApplyBoostCharge(MonoObject* kart) {
+    if (!kart) return;
+    if (!g_boostChargeField)
+        g_boostChargeField = FindField(g_mono.objectGetClass(kart), "m_boostAmountCharged");
+    SetFloatField(kart, g_boostChargeField, 1.0f);
+    if (g_shared) InterlockedIncrement(&g_shared->boostTicks);
 }
 
 static void HandlePlayerUpdate(MonoObject* controller) {
@@ -179,15 +193,24 @@ static void HandlePlayerUpdate(MonoObject* controller) {
     MonoObject* kart = Invoke0(controller, "GetKart");
     if (!kart) return;
 
+    g_lastPlayerKart = kart;
     MonoObject* gearbox = Invoke0(kart, "GetGearBox");
     ApplySpeed(gearbox, (flags & GK_CHEAT_SPEED) != 0);
+    if (flags & GK_CHEAT_BOOST) ApplyBoostCharge(kart);
+}
 
-    if (flags & GK_CHEAT_BOOST) {
-        MonoClassField* charge = FindField(g_mono.objectGetClass(kart), "m_boostAmountCharged");
-        const float fullCharge = 1.0f;
-        SetFloatField(kart, charge, fullCharge);
-        if (g_shared) InterlockedIncrement(&g_shared->boostTicks);
-    }
+static void HandleGearboxUpdate(MonoObject* gearbox) {
+    if (g_shared) InterlockedIncrement(&g_shared->gearboxTicks);
+    if (!gearbox || gearbox != g_lastPlayerGearbox) return;
+    const LONG flags = g_shared ? InterlockedCompareExchange(&g_shared->flags, 0, 0) : 0;
+    ApplySpeed(gearbox, (flags & GK_CHEAT_SPEED) != 0);
+}
+
+static void HandleKartUpdate(MonoObject* kart) {
+    if (g_shared) InterlockedIncrement(&g_shared->kartTicks);
+    if (!kart || kart != g_lastPlayerKart) return;
+    const LONG flags = g_shared ? InterlockedCompareExchange(&g_shared->flags, 0, 0) : 0;
+    if (flags & GK_CHEAT_BOOST) ApplyBoostCharge(kart);
 }
 
 static void ZeroVectorProperty(MonoObject* target, const char* setter) {
@@ -238,6 +261,10 @@ static void __cdecl MethodLeave(void*, MonoMethod* method, MonoProfilerCallConte
             HandlePlayerUpdate(instance);
         } else if (className && std::strcmp(className, "GkRacingAI") == 0) {
             HandleAIUpdate(instance);
+        } else if (className && std::strcmp(className, "KartArcadeGearBox") == 0) {
+            HandleGearboxUpdate(instance);
+        } else if (className && std::strcmp(className, "Kart") == 0) {
+            HandleKartUpdate(instance);
         }
     }
     if (thisBuffer) g_mono.freeBuffer(thisBuffer);
