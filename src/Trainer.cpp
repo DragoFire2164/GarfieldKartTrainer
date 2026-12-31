@@ -326,9 +326,9 @@ static bool LaunchGame() {
     mutableCommand.push_back(L'\0');
     const std::wstring workingDir = fs::path(path).parent_path().wstring();
     std::vector<wchar_t> environment = BuildGameEnvironment();
-    // Start suspended so the bootstrap can preload Mono and register the profiler
-    // before Unity runs any managed startup code.
-    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+    // Let Windows finish the initial loader setup. The bootstrap is injected
+    // immediately after process creation and preloads the game's Mono runtime.
+    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT;
     if (!CreateProcessW(path.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE, creationFlags,
                         environment.data(), workingDir.c_str(), &si, &pi)) {
         std::wstringstream ss; ss << L"Windows could not start the game. Error: " << GetLastError();
@@ -350,33 +350,22 @@ static bool LaunchGame() {
               << L", Windows error " << g_injectWinError << L"). Game was closed.";
         Log(error.str()); SetStatus(error.str()); return false;
     }
-    // Keep the primary thread suspended while the bootstrap preloads Mono and
-    // installs the profiler. Its event is signalled on both success and failure.
-    const DWORD initWait = WaitForSingleObject(g_armedEvent, 15000);
+    // The bootstrap signals this event after preloading Mono and attempting
+    // profiler registration. The game can keep starting while the launcher waits.
+    const DWORD initWait = WaitForSingleObject(g_armedEvent, 10000);
     const DWORD waitError = (initWait == WAIT_FAILED) ? GetLastError() : 0;
-    Log(L"Profiler pre-start wait result: " + std::to_wstring(initWait) +
+    Log(L"Profiler initialization wait result: " + std::to_wstring(initWait) +
         L", Windows error: " + std::to_wstring(waitError));
 
     const LONG initStatus = InterlockedCompareExchange(&g_shared->status, 0, 0);
     const LONG stage = InterlockedCompareExchange(&g_shared->initStage, 0, 0);
     const LONG error = InterlockedCompareExchange(&g_shared->lastError, 0, 0);
-
-    // Do not strand the game in a suspended state if profiler setup reports an error.
-    if (ResumeThread(pi.hThread) == (DWORD)-1) {
-        const DWORD resumeError = GetLastError();
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hThread);
-        CloseSharedObjects();
-        CloseHandle(pi.hProcess); g_gameProcess = nullptr;
-        SetStatus(L"Could not resume game process. Windows error: " + std::to_wstring(resumeError));
-        return false;
-    }
     CloseHandle(pi.hThread);
     WritePrivateProfileStringW(L"Game", L"Path", path.c_str(), g_configFile.c_str());
     SetWindowTextW(g_launchButton, L"GAME LAUNCHED");
 
     if (initWait != WAIT_OBJECT_0) {
-        SetStatus(L"PROFILER STARTUP WAIT FAILED — GAME STARTED");
+        SetStatus(L"PROFILER STARTUP WAIT FAILED — GAME RUNNING");
         SetDetails(L"Wait result " + std::to_wstring(initWait) + L", stage " +
                    std::to_wstring(stage) + L", error " + std::to_wstring(error) +
                    L". Open Log for diagnostics.");
