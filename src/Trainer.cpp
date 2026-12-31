@@ -254,7 +254,8 @@ static bool LaunchGame() {
     g_gamePid = pi.dwProcessId;
     g_gameProcess = pi.hProcess;
     if (!CreateSharedObjects(g_gamePid, monoRuntime.wstring())) {
-        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); g_gameProcess = nullptr;
+        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseSharedObjects();
+        CloseHandle(pi.hProcess); g_gameProcess = nullptr;
         SetStatus(L"Could not create trainer shared memory."); return false;
     }
     if (!InjectBootstrap(pi.hProcess, dllPath.wstring())) {
