@@ -339,11 +339,6 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         return 0;
     case WM_HOTKEY: HandleHotkey((int)wParam); return 0;
     case WM_TIMER: UpdateUi(); return 0;
-    case WM_NCHITTEST: {
-        LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
-        if (hit == HTCLIENT) return HTCAPTION;
-        return hit;
-    }
     case WM_CLOSE:
         if (g_shared) InterlockedExchange(&g_shared->flags, 0);
         DestroyWindow(hwnd); return 0;
