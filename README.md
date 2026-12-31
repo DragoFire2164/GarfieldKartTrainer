@@ -30,13 +30,13 @@ Do not start the game separately through Steam after opening the trainer. The ga
 
 ## Diagnostics
 
-The window shows live Player, AI, Gearbox, Kart, and Boost callback counters. **Open Log** opens:
+The window shows the Mono startup stage and live Player, AI, Gearbox, Kart, and Boost callback counters. The trainer no longer closes the game after an arbitrary 15-second startup timeout. **Open Log** opens:
 
 `%APPDATA%\GarfieldKartTrainer\trainer.log`
 
-The log records launch, bootstrap, profiler, and hotkey status. If a modifier does not activate, check whether the corresponding callback counter increases during an offline race.
+The log records launch, bootstrap, profiler, and hotkey status. If Mono initialization stalls, the window reports the stage number (0–8). If a modifier does not activate, check whether the corresponding callback counter increases during an offline race.
 
-The launcher starts the game suspended, loads the profiler bootstrap into the game process, then resumes the game. It does not replace the game executable or managed assemblies.
+The launcher starts the game and loads the profiler bootstrap into its process. The game stays open while Unity initializes Mono; the trainer reports the current initialization stage and enables the controls after the profiler is ready. It does not replace the game executable or managed assemblies.
 
 ## Status
 
