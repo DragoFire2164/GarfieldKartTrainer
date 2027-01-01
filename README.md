@@ -1,6 +1,19 @@
 # Garfield Kart Trainer
 
-Standalone Windows x64 trainer for **Garfield Kart: Furious Racing**.
+External Windows x64 trainer for **Garfield Kart: Furious Racing**.
+
+## Startup method
+
+This build uses Unity's supported Mono profiler startup option. The game is Unity 2018.4.3f1, which supports the `-monoProfiler` player argument.
+
+The trainer:
+1. Copies `mono-profiler-gktrainer.dll` beside the game executable for the session.
+2. Starts the game with `-monoProfiler gktrainer`.
+3. Creates the trainer's shared controls before resuming the game's initial thread.
+4. Lets Unity load the profiler through Mono's own startup path, before managed gameplay code runs.
+5. Removes the temporary profiler DLL after the game process exits.
+
+It does not inject a DLL into a running process, patch the game executable, replace `Assembly-CSharp.dll`, or install BepInEx. Keep the trainer open until the game closes so it can remove its temporary profiler file.
 
 ## Hotkeys
 
@@ -9,37 +22,38 @@ Standalone Windows x64 trainer for **Garfield Kart: Furious Racing**.
 | F1 | 2× player kart speed and acceleration |
 | F2 | Freeze AI karts |
 | F3 | Keep player boost charge full |
-| F4 | Disable cheats and restore normal values |
+| F4 | Disable all modifiers |
 | F6 | Hide/show trainer |
 
-## Build and download
-
-Every push to `main` runs the Windows x64 build workflow. Open the repository's **Actions** tab, select the latest successful **Build Windows trainer** run, and download the `GarfieldKartTrainer-Windows-x64` artifact. The artifact itself is the ZIP; it contains the EXE, DLL, and README directly (no ZIP-inside-a-ZIP).
+The features are intended for offline/single-player play.
 
 ## Run
 
-1. Extract the ZIP. Keep the EXE and DLL together.
-2. Start Steam.
-3. Run `GarfieldKartTrainer.exe`.
-4. Select the installed `Garfield Kart Furious Racing.exe` and click **Launch Game** in the trainer.
-5. Enter an offline race. Use the three control cards or the global F1–F3 hotkeys.
+1. Extract the ZIP.
+2. Keep `GarfieldKartTrainer.exe` and `mono-profiler-gktrainer.dll` in the same folder.
+3. Start Steam.
+4. Run `GarfieldKartTrainer.exe`.
+5. Select `Garfield Kart Furious Racing.exe` and click **Launch Game**.
+6. Enter an offline race and use the buttons or F1–F4 hotkeys.
 
-Do not start the game separately through Steam after opening the trainer. The game must be launched with the trainer so its Mono hooks are installed before managed gameplay starts.
+Do not launch the game separately through Steam while the trainer session is active.
 
 ## Diagnostics
 
-The window shows the Mono startup stage and live Player, AI, Gearbox, Kart, and Boost callback counters. The trainer no longer closes the game after an arbitrary 15-second startup timeout. **Open Log** opens:
+The trainer shows profiler startup status and live Player, AI, Gearbox, Kart, and Boost callback counters.
+
+**Open Log** opens:
 
 `%APPDATA%\GarfieldKartTrainer\trainer.log`
 
-The log records launch, bootstrap, profiler, and hotkey status. If Mono initialization stalls, the window reports the stage number (0–8). If a modifier does not activate, check whether the corresponding callback counter increases during an offline race.
+The log records trainer startup, profiler loading, API binding errors, hotkey registration, and session cleanup. If the profiler is not confirmed after startup, check that the game folder allows the trainer to create a temporary DLL beside the executable.
 
-The launcher creates the game with its primary thread suspended, loads the bootstrap through the native Windows loader, preloads the game's own Mono DLL, and registers the profiler before resuming Unity's main thread. If initialization fails, the launcher still resumes the game and reports the exact failure stage. It does not replace the game executable or managed assemblies.
+## Build
 
-## Status
+Every push to `main` runs the Windows x64 build workflow. The GitHub Actions artifact contains these files directly at the ZIP root:
 
-The trainer window reports Mono profiler status and live Player, AI, Gearbox, and Kart hook counters. Enter an offline race to exercise those hooks.
+- `GarfieldKartTrainer.exe`
+- `mono-profiler-gktrainer.dll`
+- `README.txt`
 
-The project is built for Windows x64. Actual gameplay behavior needs validation on the installed game; the status counters indicate whether the hooks are receiving updates.
-
-This is intended for offline/single-player play only.
+The build verifies both PE files are x64 and checks that the exact Mono initializer export `mono_profiler_init_gktrainer` is present.
