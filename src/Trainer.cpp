@@ -30,6 +30,7 @@ static bool g_hidden{};
 static std::wstring g_configFile;
 static std::wstring g_pluginInstalledPath;
 static bool g_pluginCopied{};
+static ULONGLONG g_launchTick{};
 static constexpr int ID_PATH = 1001;
 static constexpr int ID_BROWSE = 1002;
 static constexpr int ID_LAUNCH = 1003;
@@ -162,9 +163,15 @@ static std::vector<wchar_t> BuildGameEnvironment() {
 }
 
 static bool LaunchGame() {
-    if (g_gameProcess && WaitForSingleObject(g_gameProcess, 0) == WAIT_TIMEOUT) {
-        SetStatus(L"Game is already running through this trainer.");
-        return false;
+    if (g_gameProcess) {
+        if (WaitForSingleObject(g_gameProcess, 0) == WAIT_TIMEOUT) {
+            SetStatus(L"Game is already running through this trainer.");
+            return false;
+        }
+        CloseHandle(g_gameProcess);
+        g_gameProcess = nullptr;
+        CloseSharedObjects();
+        CleanupTemporaryProfiler();
     }
 
     const std::wstring selected = GetSelectedPath();
@@ -270,6 +277,7 @@ static bool LaunchGame() {
     SetWindowTextW(g_launchButton, L"GAME LAUNCHED");
     SetStatus(L"GAME STARTED — WAITING FOR UNITY MONO PROFILER");
     SetDetails(L"Unity is loading the trainer profiler before managed gameplay starts.");
+    g_launchTick = GetTickCount64();
     Log(L"Game launched with -monoProfiler gktrainer.");
     return true;
 }
@@ -316,7 +324,9 @@ static void UpdateUi() {
         SetDetails(L"Select Launch Game to start another session.");
         SetWindowTextW(g_launchButton, L"LAUNCH GAME");
         CloseHandle(g_gameProcess); g_gameProcess = nullptr;
+        CleanupTemporaryProfiler();
         CloseSharedObjects();
+        g_launchTick = 0;
         g_lastDrawnFlags = -1;
         RefreshControls();
         return;
@@ -330,8 +340,13 @@ static void UpdateUi() {
         SetDetails(L"Startup stage " + std::to_wstring(stage) + L". Open Log for diagnostics.");
     } else if (state == 0 || state == 1) {
         const LONG stage = InterlockedCompareExchange(&g_shared->initStage, 0, 0);
-        SetStatus(L"GAME RUNNING — WAITING FOR MONO PROFILER");
-        SetDetails(L"Bootstrap stage " + std::to_wstring(stage) + L". Game remains open while it initializes.");
+        if (g_launchTick && GetTickCount64() - g_launchTick > 15000) {
+            SetStatus(L"MONO PROFILER NOT CONFIRMED");
+            SetDetails(L"Unity has not called the profiler entry point. Check the log and game folder.");
+        } else {
+            SetStatus(L"GAME RUNNING — WAITING FOR MONO PROFILER");
+            SetDetails(L"Mono profiler stage " + std::to_wstring(stage) + L". Waiting for Unity startup.");
+        }
     } else if (state == 2) {
         const LONG player = InterlockedCompareExchange(&g_shared->playerTicks, 0, 0);
         const LONG ai = InterlockedCompareExchange(&g_shared->aiTicks, 0, 0);
@@ -537,10 +552,18 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_HOTKEY: HandleHotkey((int)wParam); return 0;
     case WM_TIMER: UpdateUi(); return 0;
     case WM_CLOSE:
+        if (g_gameProcess && WaitForSingleObject(g_gameProcess, 0) == WAIT_TIMEOUT) {
+            MessageBoxW(hwnd,
+                L"Close Garfield Kart first. The trainer needs to remove its temporary Mono profiler DLL after the game exits.",
+                L"Game still running", MB_ICONINFORMATION);
+            return 0;
+        }
         if (g_shared) InterlockedExchange(&g_shared->flags, 0);
+        CleanupTemporaryProfiler();
         DestroyWindow(hwnd); return 0;
     case WM_DESTROY:
         KillTimer(hwnd, 1);
+        CleanupTemporaryProfiler();
         UnregisterHotKey(hwnd, HK_SPEED); UnregisterHotKey(hwnd, HK_FREEZE);
         UnregisterHotKey(hwnd, HK_BOOST); UnregisterHotKey(hwnd, HK_RESET); UnregisterHotKey(hwnd, HK_OVERLAY);
         CloseSharedObjects();
