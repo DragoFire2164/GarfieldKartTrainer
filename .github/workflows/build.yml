@@ -20,40 +20,44 @@ jobs:
         with:
           arch: x64
 
-      - name: Build trainer and bootstrap DLL
+      - name: Build trainer and Unity Mono profiler
         shell: cmd
         run: |
           if not exist dist mkdir dist
           cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /W4 src\Trainer.cpp /Fe:dist\GarfieldKartTrainer.exe /link /SUBSYSTEM:WINDOWS Comdlg32.lib Shell32.lib Psapi.lib User32.lib
           if errorlevel 1 exit /b 1
-          cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /W4 /LD src\Bootstrap.cpp /Fe:dist\GarfieldKartBootstrap.dll /link /DLL
+          cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /W4 /LD src\MonoProfiler.cpp /Fe:dist\mono-profiler-gktrainer.dll /link /DLL /DEF:src\MonoProfiler.def
           if errorlevel 1 exit /b 1
 
-      - name: Prepare and verify release files
+      - name: Verify binaries and Mono initializer export
         shell: pwsh
         run: |
           Copy-Item README.md dist/README.txt
-          $files = @("dist/GarfieldKartTrainer.exe", "dist/GarfieldKartBootstrap.dll", "dist/README.txt")
+          $files = @("dist/GarfieldKartTrainer.exe", "dist/mono-profiler-gktrainer.dll", "dist/README.txt")
           foreach ($file in $files) {
             if (!(Test-Path $file -PathType Leaf)) { throw "Missing build output: $file" }
           }
-          foreach ($file in @("dist/GarfieldKartTrainer.exe", "dist/GarfieldKartBootstrap.dll")) {
+          foreach ($file in @("dist/GarfieldKartTrainer.exe", "dist/mono-profiler-gktrainer.dll")) {
             $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $file))
             $pe = [BitConverter]::ToInt32($bytes, 0x3c)
             if ([BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) {
               throw "Build output is not Windows x64: $file"
             }
           }
+          $exports = & dumpbin /nologo /exports dist/mono-profiler-gktrainer.dll
+          if ($LASTEXITCODE -ne 0 -or ($exports -join "`n") -notmatch "mono_profiler_init_gktrainer") {
+            throw "mono_profiler_init_gktrainer export is missing."
+          }
 
-      # Upload the three files directly. Do not create an inner ZIP here:
-      # GitHub Actions already packages artifacts as a ZIP download.
+      # Upload loose files directly. The Actions download ZIP contains them at
+      # the root; there is no nested archive.
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
           name: GarfieldKartTrainer-Windows-x64
           path: |
             dist/GarfieldKartTrainer.exe
-            dist/GarfieldKartBootstrap.dll
+            dist/mono-profiler-gktrainer.dll
             dist/README.txt
           if-no-files-found: error
           retention-days: 30
