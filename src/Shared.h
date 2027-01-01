@@ -2,7 +2,8 @@
 #include <Windows.h>
 #include <stdio.h>
 
-static constexpr DWORD GK_SHARED_VERSION = 3;
+static constexpr DWORD GK_SHARED_VERSION = 4;
+
 enum : LONG {
     GK_CHEAT_SPEED = 1 << 0,
     GK_CHEAT_FREEZE_AI = 1 << 1,
@@ -12,7 +13,7 @@ enum : LONG {
 struct GKSharedState {
     DWORD version;
     volatile LONG flags;
-    volatile LONG status;             // 0=starting, 1=armed, 2=profiling, -1=error
+    volatile LONG status;             // 0=starting, 1=profiler initializing, 2=ready, -1=error
     volatile LONG profilerReady;
     volatile LONG playerTicks;
     volatile LONG aiTicks;
@@ -20,8 +21,7 @@ struct GKSharedState {
     volatile LONG gearboxTicks;
     volatile LONG kartTicks;
     volatile LONG lastError;
-    volatile LONG initStage;           // 0=not started, 1=worker, 2=path, 3=loading Mono, 4=Mono loaded, 5=API bind, 6=context, 7=profiler, 8=callbacks
-    wchar_t monoRuntimePath[MAX_PATH];
+    volatile LONG initStage;          // 0=none, 1=entry, 2=API bind, 3=context, 4=callbacks, 5=ready
 };
 
 inline void MakeSharedNames(DWORD pid, wchar_t* mapping, size_t mappingCount,
