@@ -1,13 +1,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
-#include <TlHelp32.h>
 #include <CommDlg.h>
 #include <ShlObj.h>
 #include <Shellapi.h>
-#include <Psapi.h>
 #include <filesystem>
 #include <algorithm>
-#include <cstring>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -29,10 +26,10 @@ static LONG g_lastDrawnFlags = -1;
 static HANDLE g_gameProcess{}, g_mapping{}, g_armedEvent{};
 static GKSharedState* g_shared{};
 static DWORD g_gamePid{};
-static DWORD g_injectFailureStep{};
-static DWORD g_injectWinError{};
 static bool g_hidden{};
 static std::wstring g_configFile;
+static std::wstring g_pluginInstalledPath;
+static bool g_pluginCopied{};
 static constexpr int ID_PATH = 1001;
 static constexpr int ID_BROWSE = 1002;
 static constexpr int ID_LAUNCH = 1003;
@@ -95,184 +92,30 @@ static void SetStatus(const std::wstring& value) {
     if (g_status) SetWindowTextW(g_status, value.c_str());
 }
 
-static std::wstring ProcessModulePath(HANDLE process, const wchar_t* moduleName) {
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetProcessId(process));
-    if (snapshot == INVALID_HANDLE_VALUE) return {};
-    MODULEENTRY32W entry{}; entry.dwSize = sizeof(entry);
-    std::wstring result;
-    if (Module32FirstW(snapshot, &entry)) {
-        do {
-            if (_wcsicmp(entry.szModule, moduleName) == 0) { result = entry.szExePath; break; }
-        } while (Module32NextW(snapshot, &entry));
-    }
-    CloseHandle(snapshot);
-    return result;
-}
-
-static uintptr_t RemoteLdrLoadDllAddress(HANDLE process) {
-    HMODULE localNtdll = GetModuleHandleW(L"ntdll.dll");
-    const uintptr_t localBase = reinterpret_cast<uintptr_t>(localNtdll);
-    const uintptr_t localProc = localNtdll
-        ? reinterpret_cast<uintptr_t>(GetProcAddress(localNtdll, "LdrLoadDll")) : 0;
-    if (!localBase || !localProc) return 0;
-
-    // A CREATE_SUSPENDED process has not run its user-mode loader yet, so
-    // Toolhelp/PSAPI module enumeration is expected to return an empty list.
-    // Native x64 Windows processes map the system ntdll image at the same
-    // system-wide address. Verify that the target has the same image and code
-    // bytes before using the local export address in the remote process.
-    IMAGE_DOS_HEADER remoteDos{};
-    SIZE_T read = 0;
-    if (!ReadProcessMemory(process, reinterpret_cast<const void*>(localBase),
-                           &remoteDos, sizeof(remoteDos), &read) ||
-        read != sizeof(remoteDos) || remoteDos.e_magic != IMAGE_DOS_SIGNATURE ||
-        remoteDos.e_lfanew <= 0 || remoteDos.e_lfanew > 0x100000) return 0;
-
-    DWORD signature = 0;
-    if (!ReadProcessMemory(process,
-            reinterpret_cast<const void*>(localBase + static_cast<uintptr_t>(remoteDos.e_lfanew)),
-            &signature, sizeof(signature), &read) ||
-        read != sizeof(signature) || signature != IMAGE_NT_SIGNATURE) return 0;
-
-    BYTE localCode[16]{}, remoteCode[16]{};
-    std::memcpy(localCode, reinterpret_cast<const void*>(localProc), sizeof(localCode));
-    if (!ReadProcessMemory(process, reinterpret_cast<const void*>(localProc),
-                           remoteCode, sizeof(remoteCode), &read) ||
-        read != sizeof(remoteCode) || std::memcmp(localCode, remoteCode, sizeof(localCode)) != 0)
-        return 0;
-    return localProc;
-}
-#pragma pack(push, 1)
-struct RemoteUnicodeString64 {
-    USHORT length;
-    USHORT maximumLength;
-    ULONG padding;
-    ULONGLONG buffer;
-};
-#pragma pack(pop)
-static_assert(sizeof(RemoteUnicodeString64) == 16, "Unexpected x64 UNICODE_STRING layout");
-
-static bool InjectBootstrap(HANDLE process, const std::wstring& dllPath) {
-    g_injectFailureStep = 0;
-    g_injectWinError = 0;
-    if (dllPath.empty() || dllPath.size() > 30000) {
-        g_injectFailureStep = 1; g_injectWinError = ERROR_INVALID_PARAMETER; return false;
-    }
-
-    const uintptr_t remoteLdrLoadDll = RemoteLdrLoadDllAddress(process);
-    if (!remoteLdrLoadDll) {
-        g_injectFailureStep = 2;
-        g_injectWinError = GetLastError() ? GetLastError() : ERROR_MOD_NOT_FOUND;
-        return false;
-    }
-
-    // The initial game thread is suspended. A tiny x64 stub invokes ntdll's
-    // LdrLoadDll directly, avoiding the need for kernel32/LoadLibraryW to have
-    // been initialized in the target process yet.
-    std::vector<BYTE> code = {
-        0x48, 0x83, 0xEC, 0x28,             // sub rsp, 28h (x64 shadow space/alignment)
-        0x48, 0x31, 0xC9,                   // xor rcx, rcx (SearchPath = nullptr)
-        0x48, 0x31, 0xD2,                   // xor rdx, rdx (DllCharacteristics = nullptr)
-        0x49, 0xB8,                         // mov r8, imm64 (UNICODE_STRING*)
-        0,0,0,0,0,0,0,0,
-        0x49, 0xB9,                         // mov r9, imm64 (module handle output*)
-        0,0,0,0,0,0,0,0,
-        0x48, 0xB8,                         // mov rax, imm64 (LdrLoadDll)
-        0,0,0,0,0,0,0,0,
-        0xFF, 0xD0,                         // call rax
-        0x48, 0x83, 0xC4, 0x28,             // add rsp, 28h
-        0xC3                                // ret
-    };
-
-    constexpr SIZE_T codeCapacity = 64;
-    const SIZE_T unicodeOffset = codeCapacity;
-    const SIZE_T pathOffset = unicodeOffset + sizeof(RemoteUnicodeString64);
-    const SIZE_T pathBytes = (dllPath.size() + 1) * sizeof(wchar_t);
-    const SIZE_T moduleOutOffset = pathOffset + pathBytes;
-    const SIZE_T totalBytes = moduleOutOffset + sizeof(ULONGLONG);
-
-    BYTE* remoteBlock = static_cast<BYTE*>(VirtualAllocEx(
-        process, nullptr, totalBytes, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    if (!remoteBlock) {
-        g_injectFailureStep = 3; g_injectWinError = GetLastError(); return false;
-    }
-
-    const uintptr_t remoteBase = reinterpret_cast<uintptr_t>(remoteBlock);
-    const uintptr_t remoteUnicode = remoteBase + unicodeOffset;
-    const uintptr_t remotePath = remoteBase + pathOffset;
-    const uintptr_t remoteModuleOut = remoteBase + moduleOutOffset;
-    auto write64 = [&code](SIZE_T offset, ULONGLONG value) {
-        std::memcpy(code.data() + offset, &value, sizeof(value));
-    };
-    write64(12, remoteUnicode);
-    write64(22, remoteModuleOut);
-    write64(32, remoteLdrLoadDll);
-
-    RemoteUnicodeString64 unicode{};
-    unicode.length = static_cast<USHORT>(dllPath.size() * sizeof(wchar_t));
-    unicode.maximumLength = static_cast<USHORT>(pathBytes);
-    unicode.buffer = remotePath;
-    const ULONGLONG emptyModule = 0;
-    SIZE_T written{};
-
-    bool wrote = WriteProcessMemory(process, remoteBlock, code.data(), code.size(), &written) && written == code.size();
-    wrote = wrote && WriteProcessMemory(process, remoteBlock + unicodeOffset, &unicode, sizeof(unicode), &written) && written == sizeof(unicode);
-    wrote = wrote && WriteProcessMemory(process, remoteBlock + pathOffset, dllPath.c_str(), pathBytes, &written) && written == pathBytes;
-    wrote = wrote && WriteProcessMemory(process, remoteBlock + moduleOutOffset, &emptyModule, sizeof(emptyModule), &written) && written == sizeof(emptyModule);
-    if (!wrote || !FlushInstructionCache(process, remoteBlock, code.size())) {
-        g_injectFailureStep = 4; g_injectWinError = GetLastError();
-        VirtualFreeEx(process, remoteBlock, 0, MEM_RELEASE); return false;
-    }
-
-    HANDLE remoteThread = CreateRemoteThread(process, nullptr, 0,
-        reinterpret_cast<LPTHREAD_START_ROUTINE>(remoteBlock), nullptr, 0, nullptr);
-    if (!remoteThread) {
-        g_injectFailureStep = 5; g_injectWinError = GetLastError();
-        VirtualFreeEx(process, remoteBlock, 0, MEM_RELEASE); return false;
-    }
-
-    const DWORD waitResult = WaitForSingleObject(remoteThread, 20000);
-    if (waitResult != WAIT_OBJECT_0) {
-        g_injectFailureStep = 6; g_injectWinError = (waitResult == WAIT_FAILED) ? GetLastError() : WAIT_TIMEOUT;
-        CloseHandle(remoteThread);
-        // Caller terminates the process; keep the remote block valid until then.
-        return false;
-    }
-
-    DWORD ntStatusBits = 0;
-    const bool gotExit = GetExitCodeThread(remoteThread, &ntStatusBits) != FALSE;
-    CloseHandle(remoteThread);
-    ULONGLONG remoteModule = 0;
-    SIZE_T read = 0;
-    const bool gotModule = ReadProcessMemory(process, remoteBlock + moduleOutOffset, &remoteModule,
-                                              sizeof(remoteModule), &read) && read == sizeof(remoteModule);
-    VirtualFreeEx(process, remoteBlock, 0, MEM_RELEASE);
-    if (!gotExit || static_cast<LONG>(ntStatusBits) < 0 || !gotModule || remoteModule == 0) {
-        g_injectFailureStep = 7;
-        g_injectWinError = gotExit ? static_cast<DWORD>(ntStatusBits) : GetLastError();
-        return false;
-    }
-
-    const std::wstring loadedPath = ProcessModulePath(process, L"GarfieldKartBootstrap.dll");
-    if (loadedPath.empty()) {
-        g_injectFailureStep = 8; g_injectWinError = ERROR_MOD_NOT_FOUND; return false;
-    }
-    return true;
-}
-
-static bool CreateSharedObjects(DWORD pid, const std::wstring& monoRuntimePath) {
+static bool CreateSharedObjects(DWORD pid) {
     wchar_t mappingName[96], eventName[96];
     MakeSharedNames(pid, mappingName, _countof(mappingName), eventName, _countof(eventName));
-    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(GKSharedState), mappingName);
+    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                   sizeof(GKSharedState), mappingName);
     if (!g_mapping) return false;
-    g_shared = static_cast<GKSharedState*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(GKSharedState)));
+    g_shared = static_cast<GKSharedState*>(
+        MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(GKSharedState)));
     if (!g_shared) return false;
     ZeroMemory(g_shared, sizeof(*g_shared));
     g_shared->version = GK_SHARED_VERSION;
-    if (monoRuntimePath.empty() || monoRuntimePath.size() >= _countof(g_shared->monoRuntimePath)) return false;
-    wcsncpy_s(g_shared->monoRuntimePath, monoRuntimePath.c_str(), _TRUNCATE);
     g_armedEvent = CreateEventW(nullptr, TRUE, FALSE, eventName);
     return g_armedEvent != nullptr;
+}
+
+static void CleanupTemporaryProfiler() {
+    if (g_pluginCopied && !g_pluginInstalledPath.empty()) {
+        if (!DeleteFileW(g_pluginInstalledPath.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            Log(L"Could not remove temporary profiler DLL. Windows error: " + std::to_wstring(GetLastError()));
+        else
+            Log(L"Removed temporary profiler DLL from game folder.");
+    }
+    g_pluginInstalledPath.clear();
+    g_pluginCopied = false;
 }
 
 static void CloseSharedObjects() {
@@ -318,140 +161,116 @@ static std::vector<wchar_t> BuildGameEnvironment() {
     return block;
 }
 
-static fs::path FindMonoRuntime(const fs::path& gameExe) {
-    const fs::path gameDir = gameExe.parent_path();
-    const fs::path runtimeRelative =
-        fs::path(L"MonoBleedingEdge") / L"EmbedRuntime" / L"mono-2.0-bdwgc.dll";
-
-    const fs::path namedData = gameDir / (gameExe.stem().wstring() + L"_Data") / runtimeRelative;
-    std::error_code ec;
-    if (fs::is_regular_file(namedData, ec)) return namedData;
-
-    // Unity sometimes uses a data-folder name that differs slightly from the EXE.
-    ec.clear();
-    for (fs::directory_iterator it(gameDir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_directory(ec)) continue;
-        const std::wstring folder = it->path().filename().wstring();
-        if (folder.size() >= 5 && folder.compare(folder.size() - 5, 5, L"_Data") == 0) {
-            const fs::path candidate = it->path() / runtimeRelative;
-            ec.clear();
-            if (fs::is_regular_file(candidate, ec)) return candidate;
-        }
-        ec.clear();
-    }
-
-    const fs::path besideData = gameDir / runtimeRelative;
-    ec.clear();
-    if (fs::is_regular_file(besideData, ec)) return besideData;
-    return {};
-}
-
 static bool LaunchGame() {
     if (g_gameProcess && WaitForSingleObject(g_gameProcess, 0) == WAIT_TIMEOUT) {
         SetStatus(L"Game is already running through this trainer.");
         return false;
     }
-    const std::wstring path = GetSelectedPath();
-    Log(L"Launch requested: " + path);
-    if (path.empty() || !fs::exists(path)) {
-        MessageBoxW(g_window, L"Select Garfield Kart Furious Racing.exe first.", L"Garfield Kart Trainer", MB_ICONWARNING);
-        return false;
-    }
-    if (_wcsicmp(fs::path(path).filename().c_str(), L"Garfield Kart Furious Racing.exe") != 0) {
-        if (MessageBoxW(g_window, L"The selected file is not named Garfield Kart Furious Racing.exe. Launch it anyway?",
-                        L"Check game executable", MB_ICONQUESTION | MB_YESNO) != IDYES) return false;
-    }
 
-    const fs::path monoRuntime = FindMonoRuntime(fs::path(path));
-    if (monoRuntime.empty()) {
-        MessageBoxW(g_window,
-            L"Could not find mono-2.0-bdwgc.dll under the game's *_Data\\MonoBleedingEdge\\EmbedRuntime folder. Verify the game files.",
-            L"Mono runtime not found", MB_ICONERROR);
-        SetStatus(L"Mono runtime DLL not found in the Unity game data folder.");
+    const std::wstring selected = GetSelectedPath();
+    Log(L"Launch requested: " + selected);
+    if (selected.empty() || !fs::exists(selected)) {
+        MessageBoxW(g_window, L"Select Garfield Kart Furious Racing.exe first.",
+                    L"Garfield Kart Trainer", MB_ICONWARNING);
         return false;
+    }
+    const fs::path gameExe = fs::absolute(fs::path(selected));
+    if (_wcsicmp(gameExe.filename().c_str(), L"Garfield Kart Furious Racing.exe") != 0) {
+        if (MessageBoxW(g_window,
+            L"The selected file is not named Garfield Kart Furious Racing.exe. Launch it anyway?",
+            L"Check game executable", MB_ICONQUESTION | MB_YESNO) != IDYES) return false;
     }
 
     wchar_t selfPath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, selfPath, _countof(selfPath));
-    fs::path dllPath = fs::path(selfPath).parent_path() / L"GarfieldKartBootstrap.dll";
-    if (!fs::exists(dllPath)) {
-        MessageBoxW(g_window, L"GarfieldKartBootstrap.dll is missing. Keep it beside the trainer EXE.",
-                    L"Trainer files missing", MB_ICONERROR);
+    if (!GetModuleFileNameW(nullptr, selfPath, _countof(selfPath))) {
+        SetStatus(L"Could not locate the trainer folder.");
         return false;
+    }
+    const fs::path profilerSource = fs::path(selfPath).parent_path() / L"mono-profiler-gktrainer.dll";
+    if (!fs::is_regular_file(profilerSource)) {
+        MessageBoxW(g_window,
+            L"mono-profiler-gktrainer.dll is missing. Keep it beside GarfieldKartTrainer.exe.",
+            L"Trainer files missing", MB_ICONERROR);
+        SetStatus(L"Mono profiler DLL missing beside trainer.");
+        return false;
+    }
+
+    const fs::path profilerDestination = gameExe.parent_path() / L"mono-profiler-gktrainer.dll";
+    const std::wstring sourceFull = profilerSource.lexically_normal().wstring();
+    const std::wstring destinationFull = profilerDestination.lexically_normal().wstring();
+    const bool sameLocation = _wcsicmp(sourceFull.c_str(), destinationFull.c_str()) == 0;
+    g_pluginCopied = false;
+    g_pluginInstalledPath.clear();
+    if (!sameLocation) {
+        if (fs::exists(profilerDestination)) {
+            MessageBoxW(g_window,
+                L"A mono-profiler-gktrainer.dll already exists in the game folder. "
+                L"Close the game and remove that file before launching again.",
+                L"Profiler file already exists", MB_ICONWARNING);
+            SetStatus(L"Existing profiler DLL detected; refusing to overwrite it.");
+            return false;
+        }
+        if (!CopyFileW(profilerSource.c_str(), profilerDestination.c_str(), TRUE)) {
+            const DWORD error = GetLastError();
+            SetStatus(L"Could not copy profiler DLL to game folder. Windows error: " + std::to_wstring(error));
+            return false;
+        }
+        g_pluginCopied = true;
+        g_pluginInstalledPath = profilerDestination.wstring();
+        Log(L"Copied temporary Mono profiler to game directory.");
     }
 
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    std::wstring command = L"\"" + path + L"\"";
+    std::wstring command = L"\"" + gameExe.wstring() + L"\" -monoProfiler gktrainer";
     std::vector<wchar_t> mutableCommand(command.begin(), command.end());
-    mutableCommand.push_back(L'\0');
-    const std::wstring workingDir = fs::path(path).parent_path().wstring();
+    mutableCommand.push_back(L'\\0');
+    const std::wstring workingDir = gameExe.parent_path().wstring();
     std::vector<wchar_t> environment = BuildGameEnvironment();
-    // Let Windows finish the initial loader setup. The bootstrap is injected
-    // immediately after process creation and preloads the game's Mono runtime.
-    DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
-    if (!CreateProcessW(path.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE, creationFlags,
-                        environment.data(), workingDir.c_str(), &si, &pi)) {
-        std::wstringstream ss; ss << L"Windows could not start the game. Error: " << GetLastError();
-        SetStatus(ss.str()); return false;
-    }
 
-    g_gamePid = pi.dwProcessId;
-    g_gameProcess = pi.hProcess;
-    if (!CreateSharedObjects(g_gamePid, monoRuntime.wstring())) {
-        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseSharedObjects();
-        CloseHandle(pi.hProcess); g_gameProcess = nullptr;
-        SetStatus(L"Could not create trainer shared memory."); return false;
-    }
-    if (!InjectBootstrap(pi.hProcess, dllPath.wstring())) {
-        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseSharedObjects();
-        CloseHandle(pi.hProcess); g_gameProcess = nullptr;
-        std::wstringstream error;
-        error << L"Bootstrap injection failed (step " << g_injectFailureStep
-              << L", Windows error " << g_injectWinError << L"). Game was closed.";
-        Log(error.str()); SetStatus(error.str()); return false;
-    }
-    // Keep Unity's entry thread suspended until Mono's profiler is installed.
-    const DWORD initWait = WaitForSingleObject(g_armedEvent, 15000);
-    const DWORD waitError = (initWait == WAIT_FAILED) ? GetLastError() : 0;
-    Log(L"Pre-start profiler wait result: " + std::to_wstring(initWait) +
-        L", Windows error: " + std::to_wstring(waitError));
-
-    const LONG initStatus = InterlockedCompareExchange(&g_shared->status, 0, 0);
-    const LONG stage = InterlockedCompareExchange(&g_shared->initStage, 0, 0);
-    const LONG error = InterlockedCompareExchange(&g_shared->lastError, 0, 0);
-
-    // Resume even when profiler setup fails, so the user can still play normally.
-    if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
-        const DWORD resumeError = GetLastError();
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hThread);
-        CloseSharedObjects();
-        CloseHandle(pi.hProcess); g_gameProcess = nullptr;
-        SetStatus(L"Could not resume game process. Windows error: " + std::to_wstring(resumeError));
+    // Create suspended so shared memory/event handles exist before Unity calls
+    // mono_profiler_init_gktrainer through its supported -monoProfiler startup path.
+    const DWORD creationFlags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+    if (!CreateProcessW(gameExe.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
+                        creationFlags, environment.data(), workingDir.c_str(), &si, &pi)) {
+        const DWORD error = GetLastError();
+        CleanupTemporaryProfiler();
+        SetStatus(L"Windows could not start the game. Error: " + std::to_wstring(error));
         return false;
     }
-    CloseHandle(pi.hThread);
-    WritePrivateProfileStringW(L"Game", L"Path", path.c_str(), g_configFile.c_str());
-    SetWindowTextW(g_launchButton, L"GAME LAUNCHED");
 
-    if (initWait != WAIT_OBJECT_0) {
-        SetStatus(L"PROFILER STARTUP WAIT FAILED — GAME STARTED");
-        SetDetails(L"Wait result " + std::to_wstring(initWait) + L", stage " +
-                   std::to_wstring(stage) + L", error " + std::to_wstring(error) +
-                   L". Open Log for diagnostics.");
-    } else if (initStatus == 2) {
-        SetStatus(L"MONO PROFILER READY — START AN OFFLINE RACE");
-        Log(L"Bootstrap loaded and Mono profiler initialized before game startup.");
-    } else if (initStatus < 0) {
-        SetStatus(L"PROFILER STARTUP ERROR — CODE " + std::to_wstring(error));
-        SetDetails(L"Startup stage " + std::to_wstring(stage) + L". Open Log for diagnostics.");
-        Log(L"Profiler startup error " + std::to_wstring(error) + L", stage " + std::to_wstring(stage));
-    } else {
-        SetStatus(L"GAME LAUNCHED — PROFILER NOT CONFIRMED");
-        SetDetails(L"Bootstrap stage " + std::to_wstring(stage) + L". Open Log for diagnostics.");
-        Log(L"Bootstrap DLL loaded but profiler readiness was not confirmed.");
+    g_gameProcess = pi.hProcess;
+    if (!CreateSharedObjects(pi.dwProcessId)) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        g_gameProcess = nullptr;
+        CloseSharedObjects();
+        CleanupTemporaryProfiler();
+        SetStatus(L"Could not create trainer shared memory/event.");
+        return false;
     }
+
+    if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+        const DWORD error = GetLastError();
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        g_gameProcess = nullptr;
+        CloseSharedObjects();
+        CleanupTemporaryProfiler();
+        SetStatus(L"Could not start the game process. Windows error: " + std::to_wstring(error));
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    WritePrivateProfileStringW(L"Game", L"Path", gameExe.c_str(), g_configFile.c_str());
+    SetWindowTextW(g_launchButton, L"GAME LAUNCHED");
+    SetStatus(L"GAME STARTED — WAITING FOR UNITY MONO PROFILER");
+    SetDetails(L"Unity is loading the trainer profiler before managed gameplay starts.");
+    Log(L"Game launched with -monoProfiler gktrainer.");
     return true;
 }
 
