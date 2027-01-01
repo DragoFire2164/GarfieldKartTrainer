@@ -1,1 +1,1 @@
-Build revision 2: link the Windows trainer against User32.lib.
+Build revision 3: use Unity -monoProfiler startup with mono_profiler_init_gktrainer; remove remote DLL injection.
