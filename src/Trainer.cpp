@@ -231,7 +231,7 @@ static bool LaunchGame() {
     PROCESS_INFORMATION pi{};
     std::wstring command = L"\"" + gameExe.wstring() + L"\" -monoProfiler gktrainer";
     std::vector<wchar_t> mutableCommand(command.begin(), command.end());
-    mutableCommand.push_back(L'\\0');
+    mutableCommand.push_back(L'\0');
     const std::wstring workingDir = gameExe.parent_path().wstring();
     std::vector<wchar_t> environment = BuildGameEnvironment();
 
